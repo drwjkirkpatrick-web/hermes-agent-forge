@@ -1,0 +1,517 @@
+{# 12_offline_resilience.prompt.j2
+   Offline-First Resilience Prompt
+
+   Only renders if conn_offline_capable or needs_solar_power is true.
+   Generates a prompt asking for the connectivity watcher, send pausing,
+   backlog flushing, PostgreSQL WAL config, systemd Restart=always, and a
+   power failure recovery matrix.
+
+   Variables used:
+     - connectivity_profile, connectivity_check_interval, backlog_flush_strategy
+     - power_profile, has_ups, auto_recovery, storage_type, hardware_platform
+     - needs_redis, database_engine, timezone
+     - Derived: conn_offline_capable, conn_needs_watcher, db_is_postgresql
+#}
+{# This template is only generated when conn_offline_capable or needs_solar_power is True #}
+You are a senior reliability engineer designing the **Offline-First Resilience Layer** for a {{ domain_type_label | default(domain_type) }} agent running on a {{ hardware_platform }}. This deployment operates in a challenging environment — unreliable internet and/or unreliable power — and the system must keep serving customers even when the cloud is unreachable or the lights go out.
+
+---
+
+## 1. Environment Context
+
+- **Connectivity profile:** {{ connectivity_label | default(connectivity_profile) }}
+{% if conn_offline_capable %}
+- **The system must operate during internet outages.** All critical processing (reminder generation, inbound SMS parsing, payment matching) happens locally. Only the actual SMS dispatch and payment API calls require internet, and those are queued during outages.
+{% endif %}
+{% if conn_needs_watcher %}
+- **Connectivity check interval:** Every {{ connectivity_check_interval | default("30") }} seconds
+{% endif %}
+- **Backlog flush strategy:** {{ backlog_flush_strategy | default("throttled") }}
+- **Power profile:** {{ power_label | default(power_profile) }}
+- **UPS present:** {{ "Yes" if has_ups else "No" }}
+- **Auto-recovery after power failure:** {{ "Yes" if auto_recovery else "No" }}
+- **Storage type:** {{ storage_type | default("sd_card") }}
+- **Database engine:** {{ db_engine_label | default(database_engine) }}
+- **Timezone:** {{ timezone | default("Africa/Nairobi") }}
+
+---
+
+## 2. ConnectivityWatcher Class
+
+Design a `ConnectivityWatcher` that monitors internet status and broadcasts state changes to the rest of the system.
+
+### Design
+
+```python
+import asyncio
+import logging
+from enum import Enum
+from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+
+class ConnectivityState(Enum):
+    ONLINE = "online"
+    OFFLINE = "offline"
+    DEGRADED = "degraded"  # High latency but reachable
+
+class ConnectivityWatcher:
+    """
+    Monitors internet connectivity by probing known endpoints.
+    Broadcasts state changes to subscribers (scheduler, send pauser, backlog flusher).
+    """
+
+    def __init__(self, check_interval: int = 30, probe_urls: list[str] = None):
+        self.check_interval = check_interval
+        self.probe_urls = probe_urls or [
+            "https://api.africastalking.com",
+            "https://api.safaricom.co.ke",
+            "https://1.1.1.1",
+        ]
+        self.state = ConnectivityState.ONLINE
+        self.last_check = None
+        self.last_online_at = datetime.now(timezone.utc)
+        self.offline_since = None
+        self._subscribers = []
+
+    def subscribe(self, callback):
+        """Subscribe to connectivity state changes."""
+        self._subscribers.append(callback)
+
+    async def check_once(self) -> ConnectivityState:
+        """Perform a single connectivity probe."""
+        successes = 0
+        for url in self.probe_urls:
+            try:
+                response = await self.client.head(url, timeout=5.0)
+                if response.status_code < 500:
+                    successes += 1
+            except Exception:
+                pass
+
+        if successes == len(self.probe_urls):
+            return ConnectivityState.ONLINE
+        elif successes > 0:
+            return ConnectivityState.DEGRADED
+        else:
+            return ConnectivityState.OFFLINE
+
+    async def run_loop(self):
+        """Main loop — check connectivity every N seconds."""
+        while True:
+            new_state = await self.check_once()
+            self.last_check = datetime.now(timezone.utc)
+
+            if new_state != self.state:
+                logger.warning(f"Connectivity changed: {self.state.value} → {new_state.value}")
+                if new_state == ConnectivityState.ONLINE:
+                    self.last_online_at = datetime.now(timezone.utc)
+                    self.offline_since = None
+                elif new_state == ConnectivityState.OFFLINE:
+                    self.offline_since = datetime.now(timezone.utc)
+
+                self.state = new_state
+                await self._notify_subscribers(new_state)
+
+            await asyncio.sleep(self.check_interval)
+
+    async def _notify_subscribers(self, new_state: ConnectivityState):
+        for callback in self._subscribers:
+            try:
+                await callback(new_state)
+            except Exception:
+                logger.exception("Subscriber callback failed")
+
+    @property
+    def is_online(self) -> bool:
+        return self.state == ConnectivityState.ONLINE
+
+    @property
+    def offline_duration(self) -> float:
+        """Seconds since going offline, or 0 if online."""
+        if self.offline_since:
+            return (datetime.now(timezone.utc) - self.offline_since).total_seconds()
+        return 0
+```
+
+### Subscribers
+- **SendPauser** — pauses `sms_send` queue when offline
+- **BacklogFlusher** — starts flushing when connectivity returns
+- **OAuthTokenManager** — skips token refresh when offline (uses cached)
+- **MetricsEmitter** — updates `connectivity_status` gauge
+
+---
+
+## 3. Send Pausing When Offline
+
+When the `ConnectivityWatcher` reports `OFFLINE`, the system must:
+
+1. **Pause outbound SMS sends** — `send_sms_task` checks `watcher.is_online` before dispatching; if offline, the task requeues itself with a 30-second delay.
+2. **Continue generating outbox rows** — reminder engine and inbound webhook handler still insert into the outbox (decision-making is local). Messages sit in `status=pending` until connectivity returns.
+3. **Queue STK Push requests** — store STK Push requests in a `pending_stk_pushes` table; trigger them when back online.
+4. **Log the pause** — audit log entry: `sms_paused`, reason: `connectivity_offline`.
+
+### Implementation
+
+```python
+@celery_app.task(bind=True, max_retries=None)
+def send_sms_task(self, message_id: int):
+    if not connectivity_watcher.is_online:
+        # Requeue — check again in 30 seconds
+        raise self.retry(countdown=30)
+
+    try:
+        message = db.query(OutboxMessage).filter_by(id=message_id).first()
+        adapter.send(message)
+        message.status = "sent"
+    except Exception as exc:
+        raise self.retry(exc=exc, countdown=60)
+```
+
+---
+
+## 4. Backlog Flushing Strategy
+
+When connectivity returns (`OFFLINE → ONLINE`), the backlog must be flushed according to the **{{ backlog_flush_strategy | default("throttled") }}** strategy:
+
+{% if backlog_flush_strategy == "immediate" %}
+### Immediate Flush
+- Send all pending messages as fast as possible.
+- **Risk:** May hit provider rate limits if the backlog is large.
+- **Mitigation:** Monitor for 429 responses and back off if rate-limited.
+- **Implementation:** Spin up extra workers temporarily; process all `status=pending` rows.
+{% elif backlog_flush_strategy == "throttled" %}
+### Throttled Flush
+- Send N messages per second (configurable, default 10/sec).
+- Respects provider rate limits.
+- **Implementation:** A Celery task processes `status=pending` rows in batches of 10, with a 1-second sleep between batches.
+- **Priority:** Payment confirmations and appointment reminders first, then general reminders, then promotional campaigns.
+{% elif backlog_flush_strategy == "prioritized" %}
+### Prioritized Flush
+- Send in priority order:
+  1. Payment confirmations (`message_type=payment_confirmation`)
+  2. Appointment reminders (`reminder_type=appointment`)
+  3. Due-date reminders (`due_today`, `due_3`)
+  4. Late notices
+  5. Promotional campaigns
+- **Implementation:** `SELECT ... ORDER BY priority DESC, created_at ASC` from the outbox.
+{% endif %}
+
+### Backlog Flush Task
+
+```python
+@celery_app.task
+def flush_backlog():
+    """Flush pending messages when connectivity returns."""
+    if not connectivity_watcher.is_online:
+        return  # Still offline — nothing to do
+
+    pending = db.query(OutboxMessage).filter(
+        OutboxMessage.status == "pending"
+    ).order_by(
+        OutboxMessage.priority.desc(),
+        OutboxMessage.created_at.asc()
+    ).limit(BATCH_SIZE).all()
+
+    for msg in pending:
+        try:
+            adapter.send(msg)
+            msg.status = "sent"
+            db.commit()
+            time.sleep(1 / BATCH_RATE)  # Throttle
+        except Exception as exc:
+            logger.error(f"Failed to flush message {msg.id}: {exc}")
+            break  # Stop flushing if provider is rejecting
+
+    # Log backlog flush completion
+    audit.log_event("backlog_flushed", count=len(pending))
+```
+
+---
+
+## 5. PostgreSQL WAL Configuration for Crash Recovery
+
+{% if db_is_postgresql %}
+PostgreSQL's Write-Ahead Log (WAL) is the key to crash recovery. When the Pi loses power unexpectedly, PostgreSQL replays the WAL on restart to restore consistency.
+
+### WAL Configuration (`postgresql.conf`)
+
+```ini
+# ─── WAL / Crash Recovery ─────────────────────────────────────────────
+wal_level = replica
+max_wal_size = 512MB        # Allow more WAL before checkpoint
+min_wal_size = 64MB          # Minimum WAL to retain
+checkpoint_completion_target = 0.9  # Spread checkpoint I/O
+checkpoint_timeout = 5min    # Checkpoint every 5 min (not too frequent)
+wal_buffers = 16MB           # WAL write buffer
+synchronous_commit = on      # Wait for WAL flush before commit (durability)
+
+# ─── Archiving (optional, for PITR) ──────────────────────────────────
+archive_mode = off            # Enable for point-in-time recovery
+# archive_command = 'cp %p /backups/wal/%f'
+
+# ─── Connection / Performance ─────────────────────────────────────────
+shared_buffers = 256MB        # 25% of RAM (for 1GB Pi)
+effective_cache_size = 768MB  # 75% of RAM
+max_connections = 50          # Conservative for Pi
+```
+
+### Crash Recovery Process
+
+1. PostgreSQL starts → reads `pg_control` file
+2. Replays WAL from the last checkpoint to the last committed transaction
+3. Rolls back any incomplete transactions
+4. Database is consistent — no manual intervention needed
+
+### Testing Crash Recovery
+- Run `pgbench` during a simulated power cut (kill the container)
+- Verify all committed transactions are present after restart
+- Verify no partial writes in the outbox
+{% elif db_is_sqlite %}
+### SQLite Crash Recovery
+SQLite uses WAL mode for crash recovery. Configure:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;   -- Balance safety and speed
+PRAGMA wal_autocheckpoint = 1000;
+```
+
+- WAL mode allows readers to coexist with a single writer
+- On crash, SQLite recovers from the `-wal` file on next open
+- **Limitation:** No network access to the DB (single-process only)
+{% else %}
+Configure the database engine's equivalent crash recovery settings for {{ database_engine }}.
+{% endif %}
+
+---
+
+## 6. systemd Restart=always
+
+{% if auto_recovery %}
+All services must auto-restart after a crash or power failure. Use systemd with `Restart=always`.
+
+### Service Unit Files
+
+**`/etc/systemd/system/agent-app.service`**
+```ini
+[Unit]
+Description={{ project_name | default("Hermes Agent") }} — FastAPI App
+After=network.target {% if db_is_local %}docker.service{% endif %}
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent
+ExecStart=/usr/bin/docker compose up app
+ExecStop=/usr/bin/docker compose stop app
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+# Resource limits
+MemoryMax=512M
+MemorySwapMax=256M
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**`/etc/systemd/system/agent-worker.service`**
+```ini
+[Unit]
+Description={{ project_name | default("Hermes Agent") }} — Celery Worker
+After=agent-app.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent
+ExecStart=/usr/bin/docker compose up worker
+Restart=always
+RestartSec=5
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target
+```
+
+{% if needs_redis %}
+**`/etc/systemd/system/agent-beat.service`**
+```ini
+[Unit]
+Description={{ project_name | default("Hermes Agent") }} — Celery Beat
+After=agent-worker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent
+ExecStart=/usr/bin/docker compose up beat
+Restart=always
+RestartSec=5
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
+```
+{% endif %}
+
+### Docker Restart Policies
+
+If using Docker Compose, also set restart policies:
+
+```yaml
+services:
+  app:
+    restart: unless-stopped
+  worker:
+    restart: unless-stopped
+{% if needs_redis %}
+  beat:
+    restart: unless-stopped
+  redis:
+    restart: unless-stopped
+{% endif %}
+{% if db_is_local %}
+  db:
+    restart: unless-stopped
+{% endif %}
+```
+
+### Boot Sequence
+1. Pi boots → systemd starts Docker
+2. Docker starts containers (with `restart: unless-stopped`)
+3. PostgreSQL replays WAL → database is consistent
+4. Celery worker starts → reconciles stuck `sending` messages
+5. Connectivity watcher starts → probes internet
+6. If online → backlog flush begins
+{% else %}
+Auto-recovery is not enabled. Document the risk: after a power failure, the system will not restart automatically. The technician must manually start the services.
+{% endif %}
+
+---
+
+## 7. Power Failure Recovery Matrix
+
+Produce a `docs/POWER_RECOVERY_MATRIX.md` documenting what happens at each stage of a power failure and recovery:
+
+| Stage | What Happens | System State | Recovery Action |
+|-------|-------------|--------------|-----------------|
+| **Power loss** | Pi loses power instantly | All processes killed | — |
+| **Power returns** | Pi boots | BIOS → OS → Docker | systemd starts services |
+| **PostgreSQL starts** | WAL replay | DB recovering | Replays uncommitted WAL entries |
+| **DB ready** | Accepting connections | DB consistent | App and worker start |
+| **Worker starts** | Reconciliation loop | Stuck `sending` messages found | Reset to `pending` and requeue |
+| **Connectivity check** | Probe internet | Online or offline | If offline, pause sends |
+| **Backlog flush** | Send pending messages | Outbox draining | Throttled or prioritized flush |
+| **Audit log** | Record recovery | `system_recovered` event | Log offline duration, message count |
+
+### Stuck Message Reconciliation
+
+After an unexpected shutdown, some messages may be stuck in `status=sending` (the worker was mid-send when killed). The reconciliation loop:
+
+1. Find all `status=sending` messages older than 5 minutes
+2. Reset them to `status=pending`
+3. The `message_key` UNIQUE constraint prevents duplicates if the original send actually went through (the provider will have a record; we dedup on retry)
+4. Log: `message_requeued`, `message_id`, `reason=stuck_after_restart`
+
+---
+
+## 8. Storage Durability Considerations
+
+- **Storage type:** {{ storage_type | default("sd_card") }}
+{% if storage_type == "sd_card" %}
+- **SD card warning:** SD cards wear out with frequent database writes. Mitigations:
+  - Mount `/var/lib/postgresql` on a USB SSD or NVMe if possible
+  - Use `tmpfs` for `/tmp` to reduce writes
+  - Set PostgreSQL `checkpoint_timeout = 10min` to reduce WAL checkpoint frequency
+  - Consider `log_min_messages = warning` to reduce log writes
+{% elif storage_type == "usb_ssd" or storage_type == "nvme_ssd" %}
+- **SSD:** Good durability. Standard WAL configuration is fine. Enable TRIM if supported.
+{% elif storage_type == "emmc" %}
+- **eMMC:** Good durability. Similar to SSD. Monitor wear level if the tool is available.
+{% endif %}
+
+---
+
+## 9. UPS and Solar Considerations
+
+{% if has_ups %}
+### UPS Configuration
+- A UPS is present. Configure `apcupsd` or `nut` to:
+  - Monitor battery level
+  - Trigger a graceful shutdown when battery is low (before power runs out)
+  - Notify the system via a webhook or signal so it can flush the outbox before shutdown
+- **Graceful shutdown script:** Stop Celery worker → flush pending sends → stop FastAPI → stop PostgreSQL (`pg_ctl stop -m fast`)
+{% else %}
+### No UPS
+- No UPS is present. The system relies on:
+  - PostgreSQL WAL for crash recovery
+  - systemd `Restart=always` for automatic restart
+  - Stuck message reconciliation for cleanup
+- **Risk:** Sudden power cuts may corrupt the SD card. Recommend adding a UPS.
+{% endif %}
+
+{% if needs_solar_power %}
+### Solar Power Configuration
+- The site runs on solar power. Considerations:
+  - **Low-power mode:** Reduce Celery worker concurrency during low-battery periods
+  - **Scheduled downtime:** If battery is expected to deplete overnight, schedule a graceful shutdown at a configurable battery threshold
+  - **Battery monitoring:** If a charge controller with SNMP/Modbus is available, integrate battery level into the health endpoint
+  - **WAL checkpoint before shutdown:** Trigger `CHECKPOINT` before a scheduled shutdown to minimize recovery time
+{% endif %}
+
+---
+
+## Deliver
+
+Produce the following resilience deliverables:
+
+1. **`app/system/connectivity.py`** — `ConnectivityWatcher` class:
+   - `check_once()` — single probe
+   - `run_loop()` — main monitoring loop
+   - `subscribe()` — subscriber pattern
+   - `is_online` property
+
+2. **`app/system/send_pauser.py`** — Send pausing logic:
+   - Subscriber to `ConnectivityWatcher`
+   - Pauses `send_sms_task` when offline
+   - Resumes when online
+
+3. **`app/workers/backlog.py`** — Backlog flush task:
+   - {{ backlog_flush_strategy | default("throttled") | capitalize }} flush implementation
+   - Priority ordering
+   - Rate limiting
+
+4. **`app/workers/recovery.py`** — Crash recovery:
+   - Stuck message reconciliation (`sending` → `pending`)
+   - Post-restart cleanup
+   - Audit log entries for recovery events
+
+5. **`deploy/postgresql.conf`** — PostgreSQL configuration:
+   - WAL settings for crash recovery
+   - Memory tuning for {{ hardware_platform }}
+   - Connection limits
+
+6. **`deploy/*.service`** — systemd unit files:
+   - `agent-app.service`, `agent-worker.service`
+{% if needs_redis %}   - `agent-beat.service`{% endif %}
+   - All with `Restart=always`, `RestartSec=5`, memory limits
+
+7. **`docs/POWER_RECOVERY_MATRIX.md`** — The recovery matrix table from Section 7, with detailed explanations of each stage.
+
+8. **`deploy/graceful_shutdown.sh`** — Script to gracefully shut down before power loss:
+   - Stop Celery worker
+   - Flush pending sends
+   - PostgreSQL `CHECKPOINT` + fast stop
+   - Log shutdown event
+
+9. **`tests/test_resilience.py`** — Tests covering:
+   - Connectivity state transitions
+   - Send pausing when offline
+   - Backlog flush (throttled/prioritized)
+   - Stuck message reconciliation after restart
+   - Idempotent re-send (no duplicates after recovery)

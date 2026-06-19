@@ -1,0 +1,678 @@
+{# 06_payment_reconciliation.prompt.j2
+   Payment Reconciliation Prompt
+   
+   Only renders if needs_payments is true. Generates a prompt asking for
+   the payment reconciliation algorithm, idempotent handling, schema updates,
+   and code skeleton.
+   
+   Variables used:
+     - payment_providers, payment_reconciliation_mode, payment_matching_strategy
+     - currency, needs_mpesa
+     - Derived: needs_stripe, needs_flutterwave
+#}
+{# This template is only generated when needs_payments is True #}
+You are a senior payments engineer designing the **Payment Reconciliation Engine** for a {{ domain_type_label | default(domain_type) }} agent. This engine receives payment notifications from payment providers, matches them to customer accounts, updates balances, and triggers confirmation messages. It must be idempotent, auditable, and handle the realities of African mobile money (delayed webhooks, duplicate notifications, network timeouts).
+
+This runs on a Raspberry Pi alongside FastAPI and Celery. Payment reconciliation is the most financially sensitive part of the system — errors here mean real money is misattributed.
+
+---
+
+## 1. Payment Providers
+
+The system must integrate with the following payment providers:
+
+{% if payment_providers %}
+{% for provider in payment_providers %}
+{% if provider == "mpesa_stk" %}
+### M-Pesa STK Push (Safaricom Daraja API)
+- **Type:** Customer-initiated via STK prompt
+- **Flow:** System triggers STK push → Customer enters M-Pesa PIN → Payment webhook received
+- **API:** Safaricom Daraja API (OAuth, STK Push, C2B)
+- **Credentials needed:** Consumer Key, Consumer Secret, Passkey, Shortcode
+- **Callbacks:** STK Push callback URL, C2B confirmation/validation URLs
+- **Environment:** Sandbox for testing, Production for live
+- **Currency:** KES (Kenyan Shilling)
+{% elif provider == "mpesa_c2b" %}
+### M-Pesa C2B (Customer-to-Business)
+- **Type:** Customer sends money to Paybill/Till number
+- **Flow:** Customer sends money via M-Pesa menu → C2B confirmation webhook received
+- **API:** Safaricom Daraja API (C2B registration, Confirmation, Validation)
+- **Credentials needed:** Shortcode, Consumer Key, Consumer Secret
+- **Callbacks:** Confirmation URL, Validation URL
+- **Validation:** System can approve/reject payments in real-time before they complete
+- **Account Reference:** Used to match payments to customer accounts
+{% elif provider == "stripe" %}
+### Stripe
+- **Type:** Card payments via Stripe
+- **Flow:** Customer pays via Stripe Checkout → Payment webhook received
+- **API:** Stripe API (Payment Intents, Webhooks)
+- **Credentials needed:** Secret Key, Webhook Secret, Publishable Key
+- **Callbacks:** Payment succeeded, payment failed events
+- **Currency:** Multi-currency support
+{% elif provider == "paypal" %}
+### PayPal
+- **Type:** Online payments via PayPal
+- **Flow:** Customer pays via PayPal → IPN/Webhook received
+- **API:** PayPal REST API
+- **Credentials needed:** Client ID, Client Secret, Webhook ID
+{% elif provider == "flutterwave" %}
+### Flutterwave
+- **Type:** Pan-African payment gateway
+- **Flow:** Customer pays via Flutterwave → Webhook received
+- **API:** Flutterwave API
+- **Credentials needed:** Secret Key, Public Key, Webhook Secret Hash
+- **Currency:** Multi-currency (KES, NGN, GHS, USD)
+{% elif provider == "paystack" %}
+### Paystack
+- **Type:** Nigerian/African payment gateway
+- **Flow:** Customer pays via Paystack → Webhook received
+- **API:** Paystack API
+- **Credentials needed:** Secret Key, Public Key, Webhook Secret
+- **Currency:** NGN, GHS, USD, ZAR
+{% elif provider == "manual" %}
+### Manual Payment Tracking
+- **Type:** Staff records payments manually (no API integration)
+- **Flow:** Staff enters payment via admin dashboard → System processes it
+- **No webhooks:** Payment is entered via admin API
+- **Reconciliation:** No automated reconciliation — staff confirms manually
+{% elif provider == "custom" %}
+### Custom Payment System
+- **Type:** Custom payment API
+- **Flow:** Defined by the custom integration
+- **Design the adapter pattern to accommodate the custom API**
+{% endif %}
+{% endfor %}
+{% endif %}
+
+---
+
+## 2. Reconciliation Mode
+
+- **Selected mode:** {{ payment_reconciliation_mode | default("webhook") }}
+
+{% if payment_reconciliation_mode == "webhook" %}
+### Real-Time Webhook
+- Provider pushes payment notifications to our webhook endpoint
+- **Lowest latency** — payments confirmed within seconds
+- **Requirements:**
+  - Publicly accessible webhook URL (HTTPS)
+  - Provider authentication (signature/token validation)
+  - Idempotent webhook handler (handle duplicate notifications)
+  - 200 OK response within 3 seconds (provider timeout)
+  - Async processing via Celery for heavy operations
+
+**Design:**
+```
+Provider → POST /webhooks/payments/{provider}
+  → Authenticate (signature validation)
+  → Deduplicate (provider_transaction_id UNIQUE)
+  → Store raw payment notification
+  → Enqueue Celery task for processing
+  → Return 200 OK immediately
+```
+{% elif payment_reconciliation_mode == "polling" %}
+### Polling
+- System periodically checks the provider API for new payments
+- **Fallback** when webhooks aren't available or reliable
+- **Requirements:**
+  - Celery Beat task running every 1-5 minutes
+  - Provider API call to fetch recent transactions
+  - Track last-processed timestamp to avoid reprocessing
+  - Handle API rate limits
+
+**Design:**
+```
+Celery Beat (every 2 min)
+  → Call provider API: GET /transactions?since={last_timestamp}
+  → For each new transaction:
+    → Deduplicate (provider_transaction_id UNIQUE)
+    → Store payment
+    → Match to customer
+    → Trigger confirmation SMS
+  → Update last_processed timestamp
+```
+{% elif payment_reconciliation_mode == "hybrid" %}
+### Hybrid (Webhook + Polling Fallback)
+- **Primary:** Real-time webhook for immediate notification
+- **Fallback:** Polling every 5 minutes to catch missed webhooks
+- **Best of both** — webhook for speed, polling for reliability
+- **Idempotency is critical** — the same payment may arrive via both channels
+
+**Design:**
+```
+Webhook path (real-time):
+  Provider → webhook → process → 200 OK
+
+Polling path (fallback, every 5 min):
+  Celery Beat → query provider API → process new transactions
+  (deduplicated by provider_transaction_id — webhook already processed it)
+```
+{% elif payment_reconciliation_mode == "manual" %}
+### Manual Entry
+- Staff manually records payments via the admin dashboard
+- No automated reconciliation — staff confirms each payment
+- **Design:**
+  - Admin API endpoint: POST /api/payments/manual
+  - Staff enters: customer, amount, payment method, reference
+  - System matches and processes the payment
+{% endif %}
+
+---
+
+## 3. Payment Matching Strategy
+
+- **Selected strategy:** {{ payment_matching_strategy | default("phone_number") }}
+
+{% if payment_matching_strategy == "phone_number" %}
+### Match by Phone Number
+- Payment sender's phone number is matched to a customer's phone number
+- **Pros:** Simple, works for M-Pesa C2B where account reference may not be set
+- **Cons:** Multiple customers might share a phone (rare but possible)
+- **Fallback:** If no exact match, create an "unmatched payment" for manual review
+
+**Algorithm:**
+```python
+def match_payment_by_phone(db, payment: PaymentNotification) -> MatchResult:
+    # Normalize phone (remove +, leading 00, etc.)
+    normalized = normalize_phone(payment.sender_phone)
+    
+    customer = db.query(Customer).filter(
+        Customer.phone_number == normalized
+    ).first()
+    
+    if customer:
+        return MatchResult(matched=True, customer=customer, confidence="high")
+    
+    # Try partial match (last 9 digits)
+    partial = db.query(Customer).filter(
+        Customer.phone_number.like(f"%{normalized[-9:]}")
+    ).first()
+    
+    if partial:
+        return MatchResult(matched=True, customer=partial, confidence="medium")
+    
+    return MatchResult(matched=False, reason="no_customer_found")
+```
+{% elif payment_matching_strategy == "account_ref" %}
+### Match by Account Reference
+- Payment includes an account reference that maps to a customer/invoice
+- **Pros:** Precise — direct 1:1 mapping
+- **Cons:** Customer must include the correct reference when paying
+- **M-Pesa:** The account reference is set during STK Push or C2B registration
+- **Fallback:** If account ref doesn't match, try phone number matching
+
+**Algorithm:**
+```python
+def match_payment_by_account_ref(db, payment: PaymentNotification) -> MatchResult:
+    # Parse account reference (e.g., "INV-2026-001" or "CUST-12345")
+    ref = payment.account_reference.upper().strip()
+    
+    # Try invoice match
+    if ref.startswith("INV-"):
+        invoice = db.query(Invoice).filter(
+            Invoice.invoice_number == ref
+        ).first()
+        if invoice:
+            return MatchResult(matched=True, customer=invoice.customer, 
+                             invoice=invoice, confidence="high")
+    
+    # Try customer match
+    if ref.startswith("CUST-"):
+        customer = db.query(Customer).filter(
+            Customer.customer_number == ref
+        ).first()
+        if customer:
+            return MatchResult(matched=True, customer=customer, confidence="high")
+    
+    # Fallback: try phone number matching
+    return match_payment_by_phone(db, payment)
+```
+{% elif payment_matching_strategy == "amount_and_phone" %}
+### Match by Phone + Amount
+- Match using both phone number and expected payment amount
+- **Pros:** More precise than phone alone — reduces false matches
+- **Cons:** Customer may pay a different amount than expected (partial payment)
+- **Fallback:** If exact amount doesn't match, accept if within 10% of any outstanding invoice
+
+**Algorithm:**
+```python
+def match_payment_by_phone_and_amount(db, payment: PaymentNotification) -> MatchResult:
+    customer = find_customer_by_phone(db, payment.sender_phone)
+    if not customer:
+        return MatchResult(matched=False, reason="no_customer_found")
+    
+    # Find invoices with matching amount
+    invoices = db.query(Invoice).filter(
+        Invoice.customer_id == customer.id,
+        Invoice.amount == payment.amount,
+        Invoice.status.in_(["unpaid", "partially_paid"])
+    ).all()
+    
+    if len(invoices) == 1:
+        return MatchResult(matched=True, customer=customer, 
+                         invoice=invoices[0], confidence="high")
+    elif len(invoices) > 1:
+        # Multiple matches — flag for manual review
+        return MatchResult(matched=False, reason="multiple_invoice_matches",
+                         candidates=invoices, confidence="low")
+    
+    # Try partial match (within 10% of any outstanding invoice)
+    for inv in customer.outstanding_invoices:
+        if abs(inv.amount - payment.amount) / inv.amount < 0.1:
+            return MatchResult(matched=True, customer=customer,
+                             invoice=inv, confidence="medium")
+    
+    # Accept payment as unallocated credit
+    return MatchResult(matched=True, customer=customer, confidence="low",
+                     note="payment_accepted_unallocated")
+```
+{% elif payment_matching_strategy == "manual" %}
+### Manual Matching by Staff
+- Payments are stored as "unmatched" and staff manually assigns them
+- **Admin dashboard:** Shows unmatched payments, staff selects the customer
+- **Pros:** 100% accuracy (human verifies each match)
+- **Cons:** Slow, requires staff time
+- **Design:**
+  - All inbound payments stored with status `unmatched`
+  - Admin API: GET /api/payments/unmatched
+  - Admin API: POST /api/payments/{id}/match → assigns to customer/invoice
+{% endif %}
+
+---
+
+## 4. Idempotent Payment Processing
+
+**Critical requirement:** Processing the same payment twice must NEVER result in double-crediting. This is the most important safety property of the system.
+
+### Idempotency Design
+
+```python
+class PaymentProcessor:
+    def process_payment(self, notification: PaymentNotification) -> PaymentResult:
+        """Process a payment notification idempotently."""
+        
+        # 1. Check if already processed (by provider_transaction_id)
+        existing = self.db.query(Payment).filter(
+            Payment.provider_reference == notification.transaction_id
+        ).first()
+        
+        if existing and existing.reconciled:
+            logger.info(f"Payment {notification.transaction_id} already processed — skipping")
+            return PaymentResult(status="duplicate", payment=existing)
+        
+        # 2. Start a database transaction
+        with self.db.begin():
+            # 3. Insert payment record (UNIQUE constraint on provider_reference)
+            try:
+                payment = Payment(
+                    provider_reference=notification.transaction_id,
+                    amount=notification.amount,
+                    provider=notification.provider,
+                    payment_date=notification.timestamp,
+                    sender_phone=notification.sender_phone,
+                    account_reference=notification.account_reference,
+                    raw_payload=notification.raw_json,
+                    status="received"
+                )
+                self.db.add(payment)
+                self.db.flush()  # Get the ID without committing
+            except IntegrityError:
+                # Duplicate insert — another worker beat us to it
+                self.db.rollback()
+                logger.warning(f"Duplicate payment insert: {notification.transaction_id}")
+                return PaymentResult(status="duplicate")
+            
+            # 4. Match payment to customer/invoice
+            match_result = self.matcher.match(payment)
+            
+            if match_result.matched:
+                payment.customer_id = match_result.customer.id
+                payment.matched_invoice_id = match_result.invoice.id if match_result.invoice else None
+                payment.status = "matched"
+                
+                # 5. Update invoice/balance
+                if match_result.invoice:
+                    self._apply_payment_to_invoice(match_result.invoice, payment)
+                
+                # 6. Trigger confirmation SMS
+                self._enqueue_confirmation(payment, match_result.customer)
+                
+                # 7. Suppress pending reminders for paid invoice
+                if match_result.invoice and match_result.invoice.status == "paid":
+                    self._suppress_reminders(match_result.invoice)
+            
+            else:
+                payment.status = "unmatched"
+                # Notify admin of unmatched payment
+                self._notify_admin_unmatched(payment)
+        
+        return PaymentResult(status="processed", payment=payment)
+```
+
+### Double-Credit Prevention Layers
+1. **UNIQUE constraint** on `payments.provider_reference` — database level
+2. **Pre-check** — query for existing payment before insert
+3. **Transaction** — match + update + confirmation in one DB transaction
+4. **`ON CONFLICT DO NOTHING`** — safe insert for duplicates
+5. **Audit log** — every payment processing event is logged
+
+---
+
+{% if needs_mpesa %}
+## 5. M-Pesa Specific Integration
+
+### STK Push Flow
+
+```python
+class MpesaSTKAdapter:
+    async def trigger_stk_push(
+        self, 
+        phone_number: str, 
+        amount: Decimal, 
+        account_reference: str,
+        transaction_desc: str
+    ) -> str:
+        """Trigger an STK Push prompt to the customer's phone."""
+        
+        # 1. Get OAuth token
+        token = await self._get_oauth_token()
+        
+        # 2. Generate password (shortcode + passkey + timestamp)
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        password = base64.b64encode(
+            f"{self.shortcode}{self.passkey}{timestamp}".encode()
+        ).decode()
+        
+        # 3. Call Daraja STK Push API
+        response = await self.client.post(
+            f"{self.base_url}/mpesa/stkpush/v1/processrequest",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "BusinessShortCode": self.shortcode,
+                "Password": password,
+                "Timestamp": timestamp,
+                "TransactionType": "CustomerPayBillOnline",
+                "Amount": int(amount),
+                "PartyA": phone_number,
+                "PartyB": self.shortcode,
+                "PhoneNumber": phone_number,
+                "CallBackURL": self.callback_url,
+                "AccountReference": account_reference,
+                "TransactionDesc": transaction_desc
+            }
+        )
+        
+        checkout_request_id = response.json()["CheckoutRequestID"]
+        return checkout_request_id
+```
+
+### STK Push Callback Handler
+
+```python
+@router.post("/webhooks/payments/mpesa/stk")
+async def handle_mpesa_stk_callback(
+    request: Request,
+    payload: dict,
+    db: Session = Depends(get_db)
+):
+    """Handle M-Pesa STK Push callback."""
+    
+    # 1. Validate the callback (check for required fields)
+    stk_callback = payload.get("Body", {}).get("stkCallback", {})
+    checkout_request_id = stk_callback.get("CheckoutRequestID")
+    result_code = stk_callback.get("ResultCode")
+    
+    if result_code == 0:
+        # Payment successful
+        callback_metadata = stk_callback.get("CallbackMetadata", {}).get("Item", [])
+        amount = next(item["Value"] for item in callback_metadata if item["Name"] == "Amount")
+        mpesa_code = next(item["Value"] for item in callback_metadata if item["Name"] == "MpesaReceiptNumber")
+        phone = next(item["Value"] for item in callback_metadata if item["Name"] == "PhoneNumber")
+        
+        notification = PaymentNotification(
+            provider="mpesa_stk",
+            transaction_id=mpesa_code,
+            amount=Decimal(str(amount)),
+            sender_phone=str(phone),
+            account_reference=checkout_request_id,
+            timestamp=datetime.now(timezone.utc),
+            raw_json=payload
+        )
+        
+        # Enqueue async processing
+        process_payment_task.delay(notification.dict())
+    
+    else:
+        # Payment failed or cancelled
+        result_desc = stk_callback.get("ResultDesc")
+        logger.info(f"STK Push failed: {result_desc}")
+        # Update the pending STK push record as failed
+    
+    return {"status": "received"}
+```
+
+### C2B Confirmation Handler
+
+```python
+@router.post("/webhooks/payments/mpesa/c2b/confirmation")
+async def handle_mpesa_c2b_confirmation(
+    request: Request,
+    payload: dict,
+    db: Session = Depends(get_db)
+):
+    """Handle M-Pesa C2B confirmation webhook."""
+    
+    # Extract transaction details
+    transaction_id = payload.get("TransactionID")
+    amount = Decimal(str(payload.get("TransAmount", 0)))
+    sender_phone = payload.get("MSISDN")
+    account_ref = payload.get("BillRefNumber", "")
+    sender_name = payload.get("FirstName", "") + " " + payload.get("LastName", "")
+    
+    notification = PaymentNotification(
+        provider="mpesa_c2b",
+        transaction_id=transaction_id,
+        amount=amount,
+        sender_phone=sender_phone,
+        account_reference=account_ref,
+        sender_name=sender_name.strip(),
+        timestamp=datetime.now(timezone.utc),
+        raw_json=payload
+    )
+    
+    # Enqueue async processing
+    process_payment_task.delay(notification.dict())
+    
+    return {"status": "received"}
+```
+
+### C2B Validation Handler (Optional)
+
+```python
+@router.post("/webhooks/payments/mpesa/c2b/validation")
+async def handle_mpesa_c2b_validation(
+    payload: dict,
+    db: Session = Depends(get_db)
+):
+    """Validate a C2B payment before it completes."""
+    
+    # Can accept or reject the payment
+    # Return AcceptResponse or RejectResponse
+    
+    account_ref = payload.get("BillRefNumber", "")
+    customer = find_customer_by_account_ref(db, account_ref)
+    
+    if customer:
+        return {"ResultCode": 0, "ResultDesc": "Accepted"}
+    else:
+        # Reject if account ref doesn't match
+        return {"ResultCode": 1, "ResultDesc": "Rejected: Invalid account reference"}
+```
+
+### M-Pesa Token Management
+- OAuth tokens expire after 1 hour
+- Cache tokens in Redis with a 55-minute TTL
+- Refresh tokens proactively before expiry
+- Handle token refresh race conditions (multiple workers requesting tokens simultaneously)
+{% endif %}
+
+{% if needs_stripe %}
+## 6. Stripe Integration
+
+### Stripe Webhook Handler
+
+```python
+@router.post("/webhooks/payments/stripe")
+async def handle_stripe_webhook(
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    """Handle Stripe webhook events."""
+    
+    payload = await request.body()
+    signature = request.headers.get("Stripe-Signature")
+    
+    # 1. Verify webhook signature
+    try:
+        event = stripe.Webhook.construct_event(
+            payload, signature, STRIPE_WEBHOOK_SECRET
+        )
+    except ValueError:
+        raise HTTPException(400, "Invalid payload")
+    except stripe.error.SignatureVerificationError:
+        raise HTTPException(400, "Invalid signature")
+    
+    # 2. Handle the event
+    if event["type"] == "payment_intent.succeeded":
+        payment_intent = event["data"]["object"]
+        notification = PaymentNotification(
+            provider="stripe",
+            transaction_id=payment_intent["id"],
+            amount=Decimal(str(payment_intent["amount"])) / 100,  # Convert from cents
+            currency=payment_intent["currency"],
+            raw_json=event
+        )
+        process_payment_task.delay(notification.dict())
+    
+    return {"status": "received"}
+```
+{% endif %}
+
+---
+
+## 7. Unmatched Payment Handling
+
+When a payment cannot be automatically matched to a customer:
+
+1. **Store** the payment with status `unmatched`
+2. **Notify** admin via dashboard alert (or SMS to admin phone)
+3. **Ageing:** Unmatched payments older than 48 hours are flagged as critical
+4. **Admin API:**
+   - GET `/api/payments/unmatched` — list unmatched payments
+   - POST `/api/payments/{id}/match` — manually match to a customer
+   - POST `/api/payments/{id}/reject` — reject and refund (if applicable)
+
+---
+
+## 8. Reconciliation Loop
+
+Design a background reconciliation task that runs periodically:
+
+```python
+@celery_app.task(name="workers.payments.reconciliation")
+def reconcile_payments():
+    """Periodic reconciliation of payments."""
+    
+    # 1. Check for payments in "received" status that haven't been processed
+    pending = db.query(Payment).filter(Payment.status == "received").all()
+    for payment in pending:
+        process_payment_task.delay(payment.id)
+    
+    # 2. Check for unmatched payments older than 24 hours
+    old_unmatched = db.query(Payment).filter(
+        Payment.status == "unmatched",
+        Payment.created_at < datetime.now() - timedelta(hours=24)
+    ).all()
+    for payment in old_unmatched:
+        notify_admin_unmatched_task.delay(payment.id)
+    
+    # 3. Verify provider balances (optional — compare our records with provider)
+    {% if needs_mpesa %}
+    # Check M-Pesa account balance
+    mpesa_balance = mpesa_adapter.check_balance()
+    logger.info(f"M-Pesa balance: {mpesa_balance}")
+    {% endif %}
+```
+
+---
+
+## 9. Currency and Amount Handling
+
+- **Currency:** {{ currency | default("KES") }}
+- Store amounts as `DECIMAL(12, 2)` in the database — never use float
+- Handle currency conversion if multiple providers use different currencies
+- Round to 2 decimal places for all calculations
+- M-Pesa amounts are always integers (KES has no cents)
+
+---
+
+## Deliver
+
+Produce the following payment reconciliation deliverables:
+
+1. **Payment Adapter Layer** (`adapters/payments/`):
+   - Base `PaymentAdapter` interface
+   {% if needs_mpesa %}- `mpesa_adapter.py` — STK Push, C2B, token management{% endif %}
+   {% if needs_stripe %}- `stripe_adapter.py` — Payment Intents, webhooks{% endif %}
+   {% if needs_flutterwave %}- `flutterwave_adapter.py` — Payment API, webhooks{% endif %}
+   - Factory pattern for adapter selection
+
+2. **Payment Processor** (`domain/payment_processor.py`):
+   - `PaymentProcessor` class with `process_payment()` method
+   - Idempotent processing (dedup by provider_reference)
+   - Transactional match + update + confirm
+   - Unmatched payment handling
+   - Reminder suppression on payment
+
+3. **Payment Matcher** (`domain/payment_matcher.py`):
+   - Matching strategy: {{ payment_matching_strategy | default("phone_number") }}
+   - Phone number normalization
+   - Account reference parsing
+   - Confidence scoring
+   - Manual matching API support
+
+4. **Webhook Handlers** (`api/payment_webhooks.py`):
+   {% if needs_mpesa %}- POST `/webhooks/payments/mpesa/stk` — STK Push callback{% endif %}
+   {% if needs_mpesa %}- POST `/webhooks/payments/mpesa/c2b/confirmation` — C2B confirmation{% endif %}
+   {% if needs_mpesa %}- POST `/webhooks/payments/mpesa/c2b/validation` — C2B validation{% endif %}
+   {% if needs_stripe %}- POST `/webhooks/payments/stripe` — Stripe webhook{% endif %}
+   - Signature validation for each provider
+   - Async processing via Celery
+
+5. **Celery Tasks** (`workers/payments.py`):
+   - `process_payment_task` — Process a single payment notification
+   - `reconcile_payments` — Periodic reconciliation loop
+   - `notify_admin_unmatched_task` — Alert admin of unmatched payments
+
+6. **Admin API** (`api/payments.py`):
+   - GET `/api/payments` — list payments (with filters)
+   - GET `/api/payments/unmatched` — unmatched payments
+   - POST `/api/payments/{id}/match` — manual match
+   - POST `/api/payments/manual` — manual payment entry
+
+7. **Database Schema Updates** (`alembic/versions/002_payment_schema.py`):
+   - `payments` table (if not already in initial schema)
+   - `payment_webhooks` table (raw webhook storage for audit)
+   - Indexes on provider_reference (UNIQUE), customer_id, status
+   - Unmatched payments partial index
+
+8. **Unit Tests** (`tests/test_payments.py`):
+   - Test idempotent processing (same payment twice → single credit)
+   - Test matching by {{ payment_matching_strategy | default("phone_number") }}
+   - Test unmatched payment handling
+   - Test provider webhook parsing
+   - Test STK Push trigger (if M-Pesa)
+   - Test reminder suppression on payment
+   - Test concurrent payment processing (race conditions)
+
+Produce production-ready code. Every monetary calculation must use `Decimal`, never `float`. Every payment processing event must be logged to the audit trail.

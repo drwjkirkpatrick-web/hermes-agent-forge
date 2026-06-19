@@ -1,0 +1,111 @@
+# ==============================================================================
+# Question Bank: Hardware
+# Determines the target hardware platform, memory, storage, and peripherals.
+# Answers feed into: architecture prompt, deployment prompt, docker-compose template
+# ==============================================================================
+
+category: hardware
+label: "Hardware Platform"
+description: "What hardware will the Hermes agent run on?"
+
+questions:
+
+  - id: hardware_platform
+    text: "Which hardware platform are you deploying to?"
+    type: single_choice
+    required: true
+    choices:
+      - value: pi5
+        label: "Raspberry Pi 5 (8GB)"
+        hint: "Latest Pi, best performance for Docker + PostgreSQL"
+      - value: pi4_8gb
+        label: "Raspberry Pi 4 (8GB)"
+        hint: "Strong performer, widely available"
+      - value: pi4_4gb
+        label: "Raspberry Pi 4 (4GB)"
+        hint: "Good for lighter workloads"
+      - value: pi4_2gb
+        label: "Raspberry Pi 4 (2GB)"
+        hint: "Budget option — may need swap for PostgreSQL"
+      - value: pi3bplus
+        label: "Raspberry Pi 3B+ (1GB)"
+        hint: "Legacy — tight memory, consider SQLite over PostgreSQL"
+      - value: jetson
+        label: "NVIDIA Jetson (Orin Nano / Nano)"
+        hint: "ARM64 + GPU — for AI/ML workloads alongside SMS"
+      - value: other_arm64
+        label: "Other ARM64 (Orange Pi, Rock Pi, etc.)"
+        hint: "Generic ARM64 SBC"
+      - value: x86
+        label: "x86 (Intel NUC, mini PC)"
+        hint: "Not a Pi, but still edge deployment"
+    feeds_into: [architecture, deployment, docker_compose]
+
+  - id: storage_type
+    text: "What storage is available?"
+    type: single_choice
+    required: true
+    depends_on:
+      hardware_platform: [pi5, pi4_8gb, pi4_4gb, pi4_2gb, pi3bplus, jetson, other_arm64]
+    choices:
+      - value: nvme_ssd
+        label: "NVMe SSD (USB or PCIe HAT)"
+        hint: "Best for database durability — strongly recommended"
+      - value: usb_ssd
+        label: "USB SSD"
+        hint: "Good durability, faster than SD card"
+      - value: sd_card
+        label: "MicroSD card only"
+        hint: "Will wear out with database writes — consider tmpfs for /tmp"
+      - value: emmc
+        label: "eMMC module"
+        hint: "Good durability, available on some SBCs"
+    feeds_into: [deployment, architecture]
+
+  - id: ram_gb
+    text: "How much RAM does the device have?"
+    type: single_choice
+    required: true
+    depends_on:
+      hardware_platform: [other_arm64, x86]
+    choices:
+      - value: "1"
+        label: "1 GB"
+        hint: "Very tight — SQLite + lightweight worker only"
+      - value: "2"
+        label: "2 GB"
+        hint: "Minimal Docker — small PostgreSQL pool"
+      - value: "4"
+        label: "4 GB"
+        hint: "Comfortable for FastAPI + Celery + PostgreSQL"
+      - value: "8"
+        label: "8 GB"
+        hint: "Plenty — can run AI models alongside"
+      - value: "16+"
+        label: "16 GB or more"
+        hint: "Server-class"
+    feeds_into: [architecture, docker_compose]
+
+  - id: has_usb_modem
+    text: "Will you use a USB GSM modem for local SMS (instead of cloud SMS API)?"
+    type: boolean
+    required: false
+    default: false
+    hint: "A USB modem (like Huawei E173) lets you send/receive SMS without internet — critical for offline-first deployments"
+    feeds_into: [architecture, sms_provider]
+
+  - id: has_solar_power
+    text: "Is the deployment site using solar power or experiencing frequent power outages?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Enables power resilience guidance: WAL config, systemd Restart=always, UPS recommendations"
+    feeds_into: [deployment, architecture]
+
+  - id: has_gpio_sensors
+    text: "Will the agent interface with GPIO sensors or hardware (relays, LEDs, sensors)?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Enables GPIO integration prompt for hardware control"
+    feeds_into: [architecture]

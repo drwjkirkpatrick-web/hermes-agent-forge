@@ -1,0 +1,105 @@
+# ==============================================================================
+# Question Bank: Language & Locale
+# Determines languages, timezone, currency.
+# Answers feed into: templates prompt, .env template, scheduler
+# ==============================================================================
+
+category: locale
+label: "Language & Locale"
+description: "What languages, timezone, and currency?"
+
+questions:
+
+  - id: languages
+    text: "Which languages should SMS/message templates support?"
+    type: multi_choice
+    required: true
+    choices:
+      - value: en
+        label: "English"
+        hint: "Universal — include as default"
+      - value: sw
+        label: "Swahili"
+        hint: "Kenya / East Africa national language"
+      - value: fr
+        label: "French"
+        hint: "Francophone Africa (DRC, Senegal, etc.)"
+      - value: am
+        label: "Amharic"
+        hint: "Ethiopia"
+      - value: ha
+        label: "Hausa"
+        hint: "Nigeria / West Africa"
+      - value: yo
+        label: "Yoruba"
+        hint: "Nigeria"
+      - value: ig
+        label: "Igbo"
+        hint: "Nigeria"
+      - value: ar
+        label: "Arabic"
+        hint: "North Africa / Middle East"
+      - value: pt
+        label: "Portuguese"
+        hint: "Mozambique / Angola"
+      - value: es
+        label: "Spanish"
+        hint: "Latin America"
+      - value: custom
+        label: "Other (specify in description)"
+    feeds_into: [templates, inbound_workflow]
+
+  - id: timezone
+    text: "What timezone is the deployment in?"
+    type: single_choice
+    required: true
+    choices:
+      - value: Africa/Nairobi
+        label: "Africa/Nairobi (EAT, UTC+3)"
+        hint: "Kenya, Tanzania, Uganda — no DST"
+      - value: Africa/Lagos
+        label: "Africa/Lagos (WAT, UTC+1)"
+        hint: "Nigeria, Ghana — no DST"
+      - value: Africa/Cairo
+        label: "Africa/Cairo (EET, UTC+2)"
+        hint: "Egypt"
+      - value: Africa/Johannesburg
+        label: "Africa/Johannesburg (SAST, UTC+2)"
+        hint: "South Africa — no DST"
+      - value: America/Los_Angeles
+        label: "America/Los_Angeles (PT)"
+        hint: "US Pacific — has DST"
+      - value: America/New_York
+        label: "America/New_York (ET)"
+        hint: "US Eastern — has DST"
+      - value: Europe/London
+        label: "Europe/London (GMT/BST)"
+        hint: "UK — has DST"
+      - value: custom
+        label: "Other (specify IANA timezone)"
+    feeds_into: [env_template, scheduler]
+
+  - id: currency
+    text: "What currency will amounts be displayed in?"
+    type: single_choice
+    required: true
+    choices:
+      - value: KES
+        label: "KES (Kenyan Shilling)"
+      - value: NGN
+        label: "NGN (Nigerian Naira)"
+      - value: USD
+        label: "USD (US Dollar)"
+      - value: EUR
+        label: "EUR (Euro)"
+      - value: GBP
+        label: "GBP (British Pound)"
+      - value: GHS
+        label: "GHS (Ghanaian Cedi)"
+      - value: ZAR
+        label: "ZAR (South African Rand)"
+      - value: ETB
+        label: "ETB (Ethiopian Birr)"
+      - value: custom
+        label: "Other (specify)"
+    feeds_into: [templates, env_template]

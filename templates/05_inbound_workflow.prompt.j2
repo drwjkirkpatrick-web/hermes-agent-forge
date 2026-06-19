@@ -1,0 +1,651 @@
+{# 05_inbound_workflow.prompt.j2
+   Inbound SMS/Command Parser Prompt
+   
+   Generates a prompt asking for the inbound SMS keyword parser design,
+   state machine, webhook handler API contract, and test cases.
+   
+   Variables used:
+     - inbound_keywords, keyword_language_variants, languages, two_way
+     - Feature flags: needs_appointments, needs_callback, needs_hardship
+     - domain_type
+#}
+You are a senior software engineer designing the **Inbound SMS/Command Parser** for a {{ domain_type_label | default(domain_type) }} agent. This module receives inbound SMS messages from the provider webhook, parses them into intents, executes business logic, and generates response messages. It is the two-way communication bridge between customers and the system.
+
+This runs on a Raspberry Pi behind a FastAPI webhook endpoint. Every inbound message must be parsed, deduplicated, and responded to within 30 seconds.
+
+---
+
+## 1. Configuration
+
+### Two-Way SMS
+{% if two_way %}
+Two-way SMS is **enabled**. The agent receives inbound SMS and processes keywords/commands from customers.
+{% else %}
+Two-way SMS is **disabled**. The agent only sends outbound messages — no inbound keyword processing is needed.
+{% endif %}
+
+### Supported Languages
+- **Languages:** {{ languages | join(", ") }}
+- **Language labels:** {{ languages_labels | join(", ") }}
+{% if keyword_language_variants %}
+- **Localized keyword variants:** Enabled — keywords have variants in non-English languages (e.g., Swahili: LIPA for PAID, SALIO for STATUS)
+{% endif %}
+
+---
+
+## 2. Inbound Keywords
+
+The following keywords must be recognized by the parser:
+
+{% if inbound_keywords %}
+{% for kw in inbound_keywords %}
+{% if kw == "STATUS" %}
+### STATUS — Check account/balance/status
+- **Action:** Query the customer's current account status (balance, due date, next appointment)
+- **Response:** Send a status summary SMS
+- **State:** Stateless (single message in, single message out)
+- **Auth:** Sender phone must match a customer record
+{% elif kw == "PAID" %}
+### PAID — Payment claim
+- **Action:** Customer claims they have made a payment
+- **Response:** Acknowledge the claim and trigger payment reconciliation
+- **Follow-up:** If payment is found via reconciliation, send confirmation. If not found within 2 hours, send a "payment not found" message asking for the M-Pesa code.
+- **State:** Stateless → triggers async reconciliation task
+{% elif kw == "CALL" %}
+### CALL — Request a callback
+- **Action:** Create a callback request in the queue
+- **Response:** Acknowledge that staff will call within SLA (default 24 hours)
+- **State:** Stateless → creates callback_request record
+- **Auth:** Sender phone must match a customer record (or create a new one)
+{% elif kw == "HELP" %}
+### HELP — List available commands
+- **Action:** Send a list of all available keywords
+- **Response:** Compact list of commands the customer can use
+- **State:** Stateless
+- **Auth:** No auth required — available to all senders
+{% elif kw == "STOP" %}
+### STOP — Opt out of all SMS
+- **Action:** Set `sms_opt_in = FALSE` on the customer record
+- **Response:** Confirmation that they have been unsubscribed
+- **State:** Stateless
+- **Compliance:** Required by data protection regulations
+- **Exception:** Transactional messages (payment confirmations) may still be sent if required by law
+{% elif kw == "START" %}
+### START — Opt back in
+- **Action:** Set `sms_opt_in = TRUE` on the customer record
+- **Response:** Welcome back message
+- **State:** Stateless
+- **Compliance:** Required after STOP to re-enable marketing messages
+{% elif kw == "PROMO" %}
+### PROMO — Request current promotions
+- **Action:** Send active promotional messages for the customer's segment
+- **Response:** List of current offers
+- **State:** Stateless
+- **Auth:** Sender must be opted in
+{% elif kw == "POINTS" %}
+### POINTS — Check loyalty points balance
+- **Action:** Query the customer's loyalty points total
+- **Response:** Send current points balance
+- **State:** Stateless
+- **Auth:** Sender phone must match a customer record
+{% elif kw == "BOOK" %}
+### BOOK — Book an appointment
+- **Action:** Start an appointment booking flow
+- **Response:** Ask for preferred date/time
+- **State:** Multi-turn conversation (state machine)
+- **Flow:** BOOK → ask for date → ask for time → confirm booking → send confirmation
+{% elif kw == "HOURS" %}
+### HOURS — Check business hours
+- **Action:** Send the business operating hours
+- **Response:** Days and hours of operation
+- **State:** Stateless
+{% elif kw == "LOCATION" %}
+### LOCATION — Get business address
+- **Action:** Send the physical address of the business
+- **Response:** Address and directions
+- **State:** Stateless
+{% elif kw == "EXTENSION" %}
+### EXTENSION — Request payment terms extension
+- **Action:** Create a hardship/extension request in the queue
+- **Response:** Acknowledge that staff will review within SLA (default 48 hours)
+- **State:** Multi-turn (may ask for reason/details)
+- **Auth:** Sender phone must match a customer record
+{% elif kw == "BALANCE" %}
+### BALANCE — Check credit/layaway balance
+- **Action:** Query the customer's outstanding credit balance
+- **Response:** Send current balance and due date
+- **State:** Stateless
+- **Auth:** Sender phone must match a customer record
+{% elif kw == "ORDER" %}
+### ORDER — Check order status
+- **Action:** Query the customer's recent order/delivery status
+- **Response:** Send order tracking information
+- **State:** Stateless
+- **Auth:** Sender phone must match a customer record
+{% elif kw == "custom" %}
+### Custom Keywords
+Additional custom keywords may be defined. Design the parser to be extensible — new keywords can be registered via a keyword registry pattern.
+{% endif %}
+{% endfor %}
+{% else %}
+### Default Keywords
+No specific keywords were selected. Design the parser to support a configurable set of keywords. Include at minimum: STATUS, PAID, HELP, STOP, START.
+{% endif %}
+
+{% if keyword_language_variants %}
+### Localized Keyword Variants
+
+Design the keyword parser to recognize localized variants. The keyword registry should map each canonical keyword to its language variants:
+
+```python
+KEYWORD_VARIANTS = {
+    "STATUS": {
+        "en": ["STATUS", "BAL", "CHECK"],
+        "sw": ["SALIO", "HESABU"],
+        "fr": ["SOLDE", "STATUT"],
+    },
+    "PAID": {
+        "en": ["PAID", "PAYMENT", "DONE"],
+        "sw": ["LIPA", "NILIPa"],
+        "fr": ["PAYE"],
+    },
+    "CALL": {
+        "en": ["CALL", "CALLBACK", "PHONE"],
+        "sw": ["PIGA", "NIPIGIE"],
+        "fr": ["APPEL"],
+    },
+    "STOP": {
+        "en": ["STOP", "UNSUBSCRIBE", "CANCEL"],
+        "sw": ["ACHA", "SITISHI"],
+        "fr": ["ARRET", "STOP"],
+    },
+    "START": {
+        "en": ["START", "SUBSCRIBE", "YES"],
+        "sw": ["ANZA", "NDIYO"],
+        "fr": ["DEBUT"],
+    },
+    # ... add variants for all keywords and languages
+}
+```
+
+The parser should:
+1. Normalize the inbound text (uppercase, trim, remove special chars)
+2. Match against all language variants
+3. Map to the canonical keyword
+4. Use the matched language as the response language (or use the customer's preferred language)
+{% endif %}
+
+---
+
+## 3. Intent Parser Design
+
+### Parsing Pipeline
+
+```
+Inbound SMS (raw text)
+  → Normalize (uppercase, trim, strip special chars)
+  → Tokenize (split into keyword + arguments)
+  → Match keyword (against all language variants)
+  → Resolve customer (by sender phone number)
+  → Check opt-in status (except for STOP/START/HELP)
+  → Dispatch to intent handler
+  → Generate response
+  → Insert response into outbox
+```
+
+### Intent Handler Interface
+
+```python
+from abc import ABC, abstractmethod
+
+class IntentHandler(ABC):
+    """Base class for keyword intent handlers."""
+    
+    @abstractmethod
+    def can_handle(self, keyword: str, args: list[str], context: InboundContext) -> bool:
+        """Check if this handler can process the keyword."""
+        ...
+    
+    @abstractmethod
+    async def handle(self, context: InboundContext) -> IntentResult:
+        """Execute the business logic and return a response."""
+        ...
+
+@dataclass
+class InboundContext:
+    """Context for an inbound message."""
+    raw_message: str
+    keyword: str
+    args: list[str]
+    sender_phone: str
+    customer: Customer | None  # Resolved from phone number
+    language: str  # Detected or customer's preferred language
+    tenant_id: int | None
+    received_at: datetime
+    provider_event_id: str
+
+@dataclass
+class IntentResult:
+    """Result of processing an inbound message."""
+    response_template: str  # Template ID for the response
+    response_variables: dict  # Variables for the template
+    async_tasks: list[str]  # Celery task names to trigger
+    state_transition: str | None  # New conversation state (for multi-turn)
+    suppress_response: bool = False  # If True, no SMS response sent
+```
+
+### Keyword Registry
+
+```python
+class KeywordRegistry:
+    """Registry of keyword handlers."""
+    
+    def __init__(self):
+        self._handlers: dict[str, IntentHandler] = {}
+        self._variants: dict[str, dict[str, list[str]]] = {}
+    
+    def register(self, keyword: str, handler: IntentHandler, variants: dict = None):
+        """Register a keyword with its handler and language variants."""
+        self._handlers[keyword] = handler
+        if variants:
+            self._variants[keyword] = variants
+    
+    def parse(self, raw_text: str) -> tuple[str, list[str]]:
+        """Parse raw text into (canonical_keyword, arguments)."""
+        normalized = raw_text.upper().strip()
+        tokens = normalized.split()
+        if not tokens:
+            return "UNKNOWN", []
+        
+        first_word = tokens[0]
+        args = tokens[1:]
+        
+        # Check all keyword variants
+        for canonical, variants in self._variants.items():
+            for lang_words in variants.values():
+                if first_word in lang_words:
+                    return canonical, args
+        
+        # Check exact match
+        if first_word in self._handlers:
+            return first_word, args
+        
+        return "UNKNOWN", args
+    
+    def get_handler(self, keyword: str) -> IntentHandler | None:
+        return self._handlers.get(keyword)
+```
+
+---
+
+## 4. State Machine for Multi-Turn Conversations
+
+{% if needs_appointments or needs_callback or needs_hardship %}
+Several keywords require multi-turn conversations. Design a state machine for each:
+
+{% if needs_appointments %}
+### Appointment Booking State Machine (BOOK keyword)
+
+```
+[INITIAL]
+    │ Customer texts "BOOK"
+    ▼
+[AWAITING_DATE]
+    │ Customer texts a date (e.g., "15 MAY" or "TOMORROW")
+    │ Validate date is in the future and within booking window
+    ▼
+[AWAITING_TIME]
+    │ Customer texts a time (e.g., "10AM" or "14:00")
+    │ Validate time is within business hours
+    ▼
+[AWAITING_SERVICE] (optional — if multiple services)
+    │ Customer texts a service type
+    ▼
+[CONFIRMING]
+    │ System presents summary: "Book for 15 May 10AM? Reply YES or NO"
+    │ Customer texts YES or NO
+    ├── YES → [BOOKED] → Create appointment → Send confirmation
+    └── NO  → [CANCELLED] → Send cancellation message
+    │
+    Any state → Customer texts "CANCEL" → [CANCELLED]
+    Any state → Timeout (30 min) → [EXPIRED]
+```
+
+State storage:
+- Store conversation state in Redis with a TTL of 30 minutes
+- Key: `conversation:{phone_number}`
+- Value: `{ "state": "AWAITING_DATE", "context": {...}, "started_at": "..." }`
+{% endif %}
+
+{% if needs_callback %}
+### Callback Request Flow (CALL keyword)
+
+```
+[INITIAL]
+    │ Customer texts "CALL"
+    ▼
+[AWAITING_REASON] (optional)
+    │ Customer texts a reason (e.g., "payment question")
+    │ Or system skips this step and goes straight to confirmation
+    ▼
+[CONFIRMED]
+    │ Create callback_request record
+    │ Set SLA deadline (now + 24 hours)
+    │ Send acknowledgment SMS
+    │ Notify staff (via dashboard or SMS)
+```
+{% endif %}
+
+{% if needs_hardship %}
+### Hardship/Extension Request Flow (EXTENSION keyword)
+
+```
+[INITIAL]
+    │ Customer texts "EXTENSION"
+    ▼
+[AWAITING_ENTITY]
+    │ Customer selects which invoice/balance to extend
+    │ System shows list of outstanding invoices
+    ▼
+[AWAITING_REASON]
+    │ Customer texts a reason for the extension
+    ▼
+[AWAITING_REQUESTED_DAYS]
+    │ Customer texts how many days (e.g., "14" or "30")
+    │ Validate within allowed range (e.g., max 90 days)
+    ▼
+[CONFIRMING]
+    │ System presents summary: "Request 30-day extension for invoice INV-001? Reply YES or NO"
+    ├── YES → [SUBMITTED] → Create hardship_request → Send acknowledgment
+    └── NO  → [CANCELLED]
+    │
+    Any state → Customer texts "CANCEL" → [CANCELLED]
+    Any state → Timeout (60 min) → [EXPIRED]
+```
+{% endif %}
+
+### State Machine Implementation
+
+```python
+class ConversationStateMachine:
+    """Manages multi-turn SMS conversations."""
+    
+    def __init__(self, redis_client):
+        self.redis = redis_client
+        self.ttl = 1800  # 30 minutes
+    
+    async def get_state(self, phone_number: str) -> ConversationState | None:
+        """Get the current conversation state for a phone number."""
+        data = await self.redis.get(f"conversation:{phone_number}")
+        if data:
+            return ConversationState.from_json(data)
+        return None
+    
+    async def set_state(self, phone_number: str, state: ConversationState):
+        """Set or update the conversation state."""
+        await self.redis.setex(
+            f"conversation:{phone_number}",
+            self.ttl,
+            state.to_json()
+        )
+    
+    async def clear_state(self, phone_number: str):
+        """Clear the conversation state (conversation ended)."""
+        await self.redis.delete(f"conversation:{phone_number}")
+```
+
+{% else %}
+### Single-Turn Only
+No multi-turn conversation flows are needed. All keywords are stateless — single message in, single message out.
+{% endif %}
+
+---
+
+## 5. Webhook Handler API Contract
+
+Design the FastAPI webhook endpoint for receiving inbound SMS from the provider:
+
+### Endpoint: POST /webhooks/sms/inbound
+
+{% if sms_provider_primary == "africas_talking" %}
+#### Africa's Talking Webhook Format
+```json
+{
+  "linkId": "...",
+  "text": "STATUS",
+  "to": "AFRICASTKNG",
+  "id": "at_event_id_12345",
+  "date": "2026-06-19T10:30:00Z",
+  "from": "+254712345678"
+}
+```
+
+Authentication: Validate via `AT_API_KEY` in header or IP allowlist
+{% elif sms_provider_primary == "twilio" %}
+#### Twilio Webhook Format
+```json
+{
+  "MessageSid": "SM1234567890",
+  "From": "+254712345678",
+  "To": "+254700000000",
+  "Body": "STATUS",
+  "MessageStatus": "received"
+}
+```
+
+Authentication: Validate Twilio signature (HMAC-SHA1)
+{% elif sms_provider_primary == "vonage" %}
+#### Vonage Webhook Format
+```json
+{
+  "message-id": "vonage_msg_123",
+  "msisdn": "254712345678",
+  "to": "254700000000",
+  "text": "STATUS",
+  "type": "text"
+}
+```
+
+Authentication: Validate via signed webhook or API key
+{% else %}
+#### Generic Webhook Format
+```json
+{
+  "event_id": "unique_event_id",
+  "from": "+254712345678",
+  "to": "+254700000000",
+  "text": "STATUS",
+  "timestamp": "2026-06-19T10:30:00Z"
+}
+```
+
+Authentication: Validate via shared secret or HMAC signature
+{% endif %}
+
+### Handler Implementation
+
+```python
+@router.post("/webhooks/sms/inbound")
+async def handle_inbound_sms(
+    request: Request,
+    payload: dict = Depends(parse_provider_payload),
+    db: Session = Depends(get_db),
+):
+    """Handle inbound SMS from the provider webhook."""
+    # 1. Authenticate the request (provider-specific)
+    if not authenticate(request, payload):
+        raise HTTPException(401, "Invalid authentication")
+    
+    # 2. Deduplicate by provider_event_id
+    existing = check_duplicate(db, payload.event_id)
+    if existing:
+        return {"status": "duplicate", "ignored": True}
+    
+    # 3. Store the inbound message
+    inbound = store_inbound(db, payload)
+    
+    # 4. Parse the keyword
+    keyword, args = keyword_registry.parse(payload.text)
+    
+    # 5. Resolve customer by phone number
+    customer = find_customer(db, payload.from_phone)
+    
+    # 6. Check conversation state (for multi-turn)
+    state = await state_machine.get_state(payload.from_phone)
+    
+    # 7. Dispatch to intent handler
+    handler = keyword_registry.get_handler(keyword)
+    if handler:
+        result = await handler.handle(context)
+    else:
+        result = handle_unknown(context)
+    
+    # 8. Generate response and insert into outbox
+    if not result.suppress_response:
+        insert_response(db, result, customer)
+    
+    # 9. Trigger async tasks
+    for task_name in result.async_tasks:
+        celery_app.send_task(task_name, args=[inbound.id])
+    
+    return {"status": "processed", "keyword": keyword}
+```
+
+### Outbound Webhook (Delivery Callbacks)
+Also design the delivery callback endpoint:
+
+```
+POST /webhooks/sms/delivery
+```
+
+- Receives delivery status updates from the provider
+- Deduplicates by `provider_event_id`
+- Updates `outbound_messages.status` to `delivered` or `failed`
+- Handles late callbacks (message already in terminal state → ignore)
+
+---
+
+## 6. Edge Cases and Error Handling
+
+### 6.1 Unknown Keyword
+- **Scenario:** Customer texts something that doesn't match any keyword
+- **Response:** Send a help message: "Sorry, we didn't understand. Text HELP for available commands."
+- **Logging:** Log the unrecognized text for analysis
+
+### 6.2 Unrecognized Phone Number
+- **Scenario:** Sender phone doesn't match any customer record
+- **Handling:** 
+  - For STATUS/PAID/BALANCE: Respond "Your phone number is not registered. Please contact {{ organization_name | default("us") }} at {{ '{{ support_phone }}' }}."
+  - For HELP/HOURS/LOCATION: Respond normally (no auth needed)
+  - For STOP/START: Create a stub customer record and process
+  - For BOOK/CALL/EXTENSION: Create a new customer record if multi_tenant allows
+
+### 6.3 Opted-Out Customer Sending Commands
+- **Scenario:** Customer has `sms_opt_in = FALSE` but texts STATUS
+- **Handling:** 
+  - Process STATUS/BALANCE/HELP (informational, no marketing)
+  - Block PROMO (marketing)
+  - Process STOP (no-op, already opted out)
+  - Process START (re-opt-in)
+
+### 6.4 Rapid Fire Messages
+- **Scenario:** Customer sends 5 messages in 10 seconds
+- **Handling:** 
+  - Rate limit: max 5 inbound messages per minute per phone number
+  - After rate limit: respond "Too many messages. Please wait a minute and try again."
+  - Log for potential abuse
+
+### 6.5 Empty Message
+- **Scenario:** Customer sends a blank SMS
+- **Response:** Send help message
+
+### 6.6 Very Long Message
+- **Scenario:** Customer sends a multi-segment SMS (essay)
+- **Handling:** Concatenate all segments, parse the first keyword, ignore the rest for parsing but store the full text
+
+### 6.7 Conversation State Expired
+- **Scenario:** Customer was in a BOOK flow, didn't respond for 30 minutes, then texts "YES"
+- **Handling:** State has expired. Treat "YES" as an unknown keyword. Send help message.
+
+### 6.8 Provider Sends Duplicate Webhook
+- **Scenario:** Provider retries the same inbound webhook (network timeout)
+- **Handling:** Deduplicate by `provider_event_id`. Return 200 OK but don't process again.
+
+### 6.9 System Under Load
+- **Scenario:** 50 inbound messages arrive at once (campaign response surge)
+- **Handling:** 
+  - Process messages via Celery async task (don't block the webhook response)
+  - Return 200 OK immediately after storing the inbound message
+  - Process the parsing and response in a background task
+
+---
+
+## 7. Rate Limiting and Abuse Prevention
+
+Design rate limiting for inbound messages:
+- **Per-phone limit:** Max 5 messages per minute, 20 per hour
+- **Global limit:** Max 100 inbound messages per minute (protect the system)
+- **Cooldown:** After rate limit hit, respond once with "Too many messages" then suppress further messages for 5 minutes
+
+---
+
+## Deliver
+
+Produce the following inbound workflow deliverables:
+
+1. **Intent Parser Module** (`domain/inbound_parser.py`):
+   - `KeywordRegistry` class
+   - `IntentHandler` base class and all keyword handlers
+   - Text normalization and tokenization
+   - Language variant matching
+   - Customer resolution by phone number
+   - Opt-in status enforcement
+
+2. **State Machine** (`domain/conversation_state.py`):
+   {% if needs_appointments or needs_callback or needs_hardship %}
+   - `ConversationStateMachine` class (Redis-backed)
+   - State definitions for all multi-turn flows
+   - State transitions and validation
+   - Timeout handling
+   {% else %}
+   - No state machine needed (all single-turn)
+   {% endif %}
+
+3. **Webhook Handler** (`api/webhooks.py`):
+   - POST `/webhooks/sms/inbound` — Inbound SMS handler
+   - POST `/webhooks/sms/delivery` — Delivery callback handler
+   - Provider-specific authentication
+   - Provider payload parsing ({{ sms_provider_label | default(sms_provider_primary) }} format)
+   - Deduplication by provider_event_id
+   - Async processing via Celery
+
+4. **Rate Limiter** (`infra/rate_limiter.py`):
+   - Per-phone rate limiting
+   - Global rate limiting
+   - Redis-backed sliding window
+
+5. **Intent Handlers** (`domain/intents/`):
+   - Each keyword as a separate handler module
+   - `status_handler.py`, `paid_handler.py`, `call_handler.py`, etc.
+   - Clear separation of concerns
+   - Full test coverage
+
+6. **Test Cases** (`tests/test_inbound_parser.py`):
+   - Test each keyword parsing (all language variants)
+   - Test unknown keyword handling
+   - Test unrecognized phone number
+   - Test opted-out customer behavior
+   - Test rate limiting
+   - Test duplicate webhook handling
+   - Test conversation state transitions
+   - Test conversation timeout
+   - Test empty and long messages
+
+7. **Webhook API Documentation** (`docs/webhooks.md`):
+   - Endpoint specifications
+   - Request/response formats
+   - Authentication methods
+   - Error codes
+   - Rate limiting documentation
+
+Produce production-ready code with full type annotations, error handling, and logging. Every inbound message should be logged with its parsed intent and response for auditability.

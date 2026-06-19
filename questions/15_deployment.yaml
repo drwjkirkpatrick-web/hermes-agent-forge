@@ -1,0 +1,84 @@
+# ==============================================================================
+# Question Bank: Deployment & DevOps
+# Determines how the agent is deployed, updated, and monitored.
+# Answers feed into: deployment prompt, docker-compose, CI/CD
+# ==============================================================================
+
+category: deployment
+label: "Deployment & DevOps"
+description: "How will the agent be deployed and maintained?"
+
+questions:
+
+  - id: deployment_method
+    text: "How will the agent be deployed?"
+    type: single_choice
+    required: true
+    choices:
+      - value: docker_compose
+        label: "Docker Compose"
+        hint: "Recommended — containerized, reproducible, easy updates"
+      - value: bare_metal
+        label: "Bare metal (systemd services)"
+        hint: "Direct install — lighter weight, less isolation"
+      - value: k3s
+        label: "K3s (lightweight Kubernetes)"
+        hint: "For multi-Pi or advanced orchestration"
+      - value: docker_only
+        label: "Single Docker container"
+        hint: "All-in-one container — simplest but least flexible"
+    feeds_into: [deployment, docker_compose]
+
+  - id: ci_cd
+    text: "Do you want CI/CD pipeline configuration?"
+    type: single_choice
+    required: false
+    choices:
+      - value: github_actions
+        label: "GitHub Actions (test + ARM64 build)"
+        hint: "Runs tests on push, builds ARM64 Docker image"
+      - value: gitlab_ci
+        label: "GitLab CI"
+        hint: "Self-hosted or gitlab.com"
+      - value: none
+        label: "No CI/CD"
+        hint: "Manual build and deploy"
+    feeds_into: [deployment]
+
+  - id: monitoring
+    text: "What monitoring do you need?"
+    type: multi_choice
+    required: false
+    choices:
+      - value: health_endpoint
+        label: "Health check endpoint (/health)"
+        hint: "Simple JSON status — recommended for all deployments"
+      - value: admin_dashboard
+        label: "Admin dashboard (web UI)"
+        hint: "Shows message stats, SMS spend, campaign metrics"
+      - value: log_files
+        label: "Log files (structured JSON)"
+        hint: "For external log aggregation"
+      - value: prometheus
+        label: "Prometheus metrics endpoint"
+        hint: "For Grafana dashboards and alerting"
+      - value: sms_alerts
+        label: "SMS alerts to admin on critical errors"
+        hint: "Sends SMS to admin phone on system failure"
+    feeds_into: [deployment, architecture]
+
+  - id: auto_update
+    text: "Should the system auto-update from Git?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Pulls latest code from Git on service restart — risky for production"
+    feeds_into: [deployment]
+
+  - id: pilot_runbook
+    text: "Do you need a pilot deployment runbook?"
+    type: boolean
+    required: false
+    default: true
+    hint: "Step-by-step checklist for first deployment: setup, verify, test, rollback"
+    feeds_into: [deployment]

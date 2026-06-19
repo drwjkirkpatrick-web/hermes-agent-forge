@@ -1,0 +1,70 @@
+# ==============================================================================
+# Question Bank: Communication Channels
+# Determines which communication platforms the agent uses.
+# Answers feed into: architecture prompt, inbound workflow, templates
+# ==============================================================================
+
+category: communication
+label: "Communication Channels"
+description: "How will the agent communicate with end users?"
+
+questions:
+
+  - id: comm_channels
+    text: "Which communication channels does the agent need to support?"
+    type: multi_choice
+    required: true
+    choices:
+      - value: sms
+        label: "SMS (text messages)"
+        hint: "Primary channel for feature phone users — no internet needed"
+      - value: telegram
+        label: "Telegram"
+        hint: "Rich messaging, requires internet on both ends"
+      - value: ussd
+        label: "USSD (interactive menu, *123#)"
+        hint: "Session-based, works on all phones — common in Africa"
+      - value: whatsapp
+        label: "WhatsApp Business API"
+        hint: "Popular messaging app — requires WhatsApp Business account"
+      - value: voice
+        label: "Voice (IVR / phone calls)"
+        hint: "For users who can't read or prefer voice"
+      - value: email
+        label: "Email"
+        hint: "For admin notifications or email-capable users"
+      - value: api
+        label: "REST API (dashboard / web app)"
+        hint: "Admin dashboard for management"
+    feeds_into: [architecture, inbound_workflow, templates]
+
+  - id: primary_channel
+    text: "Which channel is the PRIMARY one (most users interact through this)?"
+    type: single_choice
+    required: true
+    depends_on:
+      comm_channels: [sms, telegram, ussd, whatsapp, voice, email, api]
+    choices:
+      - value: sms
+        label: "SMS"
+      - value: telegram
+        label: "Telegram"
+      - value: ussd
+        label: "USSD"
+      - value: whatsapp
+        label: "WhatsApp"
+      - value: voice
+        label: "Voice"
+      - value: email
+        label: "Email"
+      - value: api
+        label: "API / Web Dashboard"
+    feeds_into: [architecture, templates]
+
+  - id: two_way
+    text: "Does the agent need to receive and process inbound messages (two-way)?"
+    type: boolean
+    required: true
+    default: true
+    hint: "If yes, the agent parses inbound SMS keywords / Telegram commands / USSD menus"
+    feeds_into: [inbound_workflow, architecture]

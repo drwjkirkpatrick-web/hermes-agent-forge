@@ -1,0 +1,6 @@
+# Hermes Agent Forge — Dependencies
+# Install: pip install -r requirements.txt
+
+PyYAML>=6.0
+Jinja2>=3.1
+# Note: Python 3.11+ is required (uses | union type syntax in source)

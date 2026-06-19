@@ -1,0 +1,80 @@
+{
+  "project_name": "oregon-school-agent",
+  "answers": {
+    "hardware_platform": "pi5",
+    "storage_type": "nvme_ssd",
+    "has_usb_modem": false,
+    "has_solar_power": false,
+    "has_gpio_sensors": false,
+
+    "comm_channels": ["sms", "api"],
+    "primary_channel": "sms",
+    "two_way": true,
+
+    "sms_provider_primary": "twilio",
+    "sms_provider_fallback": "none",
+    "sms_sender_id": "long_number",
+    "sms_cost_tracking": true,
+
+    "needs_payments": true,
+    "payment_providers": ["stripe"],
+    "payment_reconciliation_mode": "webhook",
+    "payment_matching_strategy": "account_ref",
+
+    "database_engine": "postgresql",
+    "database_location": "local",
+    "needs_redis": true,
+    "backup_strategy": "s3_sync",
+
+    "domain_type": "school",
+    "domain_description": "A K-12 school in Oregon that sends tuition payment reminders to parents via SMS, processes Stripe payments, and manages callback requests and financial hardship extensions.",
+    "organization_name": "Cascade Academy",
+    "multi_tenant": false,
+
+    "languages": ["en"],
+    "timezone": "America/Los_Angeles",
+    "currency": "USD",
+
+    "compliance_framework": ["ferpa"],
+    "needs_audit_trail": true,
+    "data_retention_days": "1095",
+    "needs_pii_masking": true,
+
+    "connectivity_profile": "always_online",
+    "connectivity_check_interval": "60",
+    "backlog_flush_strategy": "throttled",
+
+    "power_profile": "stable",
+    "has_ups": false,
+    "auto_recovery": true,
+
+    "anti_dup_level": "full_12_layer",
+    "dedup_strategy": "composite_hash",
+
+    "features_reminders": ["due_14", "due_3", "due_today", "late_notice"],
+    "features_campaigns": false,
+    "features_loyalty": false,
+    "features_credit": false,
+    "features_segmentation": false,
+    "features_appointments": false,
+    "features_callback": true,
+    "features_hardship": true,
+    "features_business_hours": false,
+    "features_quiet_hours": true,
+
+    "inbound_keywords": ["STATUS", "PAID", "CALL", "HELP", "STOP", "START", "EXTENSION"],
+    "keyword_language_variants": false,
+
+    "template_tone": "professional",
+    "template_variables": ["first_name", "last_name", "organization_name", "amount", "due_date", "balance", "support_phone", "account_ref"],
+    "include_opt_out_text": true,
+    "template_segment_limit": true,
+
+    "deployment_method": "docker_compose",
+    "ci_cd": "github_actions",
+    "monitoring": ["health_endpoint", "admin_dashboard", "log_files"],
+    "auto_update": false,
+    "pilot_runbook": true
+  },
+  "question_count": 38
+}

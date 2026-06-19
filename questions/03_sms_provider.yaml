@@ -1,0 +1,86 @@
+# ==============================================================================
+# Question Bank: SMS Provider
+# Determines which SMS gateway(s) the agent uses.
+# Answers feed into: architecture prompt, adapter prompt, .env template
+# ==============================================================================
+
+category: sms_provider
+label: "SMS Provider"
+description: "Which SMS gateway service will deliver messages?"
+show_if:
+  comm_channels: [sms]
+
+questions:
+
+  - id: sms_provider_primary
+    text: "Which SMS provider will be the PRIMARY gateway?"
+    type: single_choice
+    required: true
+    choices:
+      - value: africas_talking
+        label: "Africa's Talking"
+        hint: "Pan-African SMS API, local routing, KES billing, low cost"
+      - value: twilio
+        label: "Twilio"
+        hint: "Global SMS, good documentation, higher cost for Africa"
+      - value: vonage
+        label: "Vonage (Nexmo)"
+        hint: "Global SMS API, competitive pricing"
+      - value: messagebird
+        label: "MessageBird"
+        hint: "Global SMS + omnichannel"
+      - value: usb_modem
+        label: "USB GSM Modem (local SIM)"
+        hint: "No API needed — sends via AT commands. Works offline. Cheapest per-SMS."
+      - value: custom
+        label: "Custom / self-hosted gateway"
+        hint: "You have your own SMS gateway (e.g., playSMS, Jasmin)"
+    feeds_into: [architecture, adapter, env_template]
+
+  - id: sms_provider_fallback
+    text: "Do you want a fallback SMS provider for redundancy?"
+    type: single_choice
+    required: false
+    choices:
+      - value: none
+        label: "No fallback (single provider)"
+        hint: "Simpler setup, but no redundancy"
+      - value: twilio
+        label: "Twilio (fallback)"
+        hint: "Use Twilio if primary provider is down"
+      - value: africas_talking
+        label: "Africa's Talking (fallback)"
+        hint: "Use AT if primary is down"
+      - value: usb_modem
+        label: "USB Modem (fallback)"
+        hint: "Local SIM as last resort — works without internet"
+      - value: vonage
+        label: "Vonage (fallback)"
+    feeds_into: [architecture, adapter, env_template]
+
+  - id: sms_sender_id
+    text: "Do you have a custom sender ID or short code?"
+    type: single_choice
+    required: false
+    choices:
+      - value: alphanumeric
+        label: "Alphanumeric sender ID (e.g., CLINIC)"
+        hint: "Custom name shown as sender — requires provider registration"
+      - value: short_code
+        label: "Short code (e.g., 12345)"
+        hint: "Numeric short code — requires provider registration"
+      - value: long_number
+        label: "Long number (standard phone number)"
+        hint: "Default — no registration needed"
+      - value: not_sure
+        label: "Not sure / will configure later"
+        hint: "Use provider default for now"
+    feeds_into: [env_template, adapter]
+
+  - id: sms_cost_tracking
+    text: "Do you need per-message cost tracking and budget caps?"
+    type: boolean
+    required: false
+    default: true
+    hint: "Tracks KES/USD per SMS segment, enforces daily budget limits"
+    feeds_into: [architecture, business_logic]

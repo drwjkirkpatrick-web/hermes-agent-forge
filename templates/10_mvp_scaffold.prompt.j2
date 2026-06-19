@@ -1,0 +1,548 @@
+{# 10_mvp_scaffold.prompt.j2
+   End-to-End MVP Scaffolding Prompt
+
+   The master prompt that ties everything together. References ALL context
+   variables and asks for a complete, runnable codebase scaffold. Includes
+   domain-specific sections based on domain_type.
+
+   Variables used:
+     - ALL context variables (project_name, organization_name, domain_type,
+       domain_description, hardware_platform, comm_channels, sms_provider_primary,
+       database_engine, connectivity_profile, power_profile, timezone, currency,
+       languages, compliance_framework, anti_dup_level, needs_redis, etc.)
+     - All feature flags (needs_sms, needs_payments, needs_mpesa, needs_campaigns,
+       needs_loyalty, needs_credit, needs_segmentation, needs_appointments,
+       needs_callback, needs_hardship, needs_business_hours, needs_quiet_hours,
+       needs_audit_trail, needs_pii_masking, needs_cost_tracking, needs_usb_modem,
+       needs_gpio, needs_solar_power)
+     - Derived labels (sms_provider_label, db_engine_label, domain_type_label,
+       connectivity_label, power_label, compliance_label)
+#}
+You are a senior full-stack engineer and software architect. Your task is to produce a **complete, runnable MVP scaffold** for {{ organization_name | default("the organization") }} — a {{ domain_type_label | default(domain_type) }} agent that runs on a {{ hardware_platform }} (ARM64) and serves end users primarily via SMS.
+
+This is the master scaffolding prompt. It references all prior architecture, data model, and feature prompts and asks you to produce a single cohesive codebase that can be cloned, configured, and run end-to-end.
+
+---
+
+## 1. Project Overview
+
+- **Project name:** {{ project_name | default("hermes-agent") }}
+- **Organization:** {{ organization_name | default("the organization") }}
+- **Domain:** {{ domain_type_label | default(domain_type) }}
+- **Description:** {{ domain_description | default("SMS-based customer engagement agent") }}
+- **Hardware:** {{ hardware_platform }} (ARM64)
+- **Timezone:** {{ timezone | default("Africa/Nairobi") }}
+- **Currency:** {{ currency | default("KES") }}
+- **Languages:** {{ languages_labels | join(", ") }}
+
+### Communication Channels
+{% if needs_sms %}- SMS (primary){% endif %}
+{% if needs_telegram %}- Telegram{% endif %}
+{% if needs_whatsapp %}- WhatsApp Business{% endif %}
+{% if needs_ussd %}- USSD{% endif %}
+{% if needs_voice %}- Voice (IVR){% endif %}
+{% if needs_email %}- Email{% endif %}
+{% if needs_api %}- REST API / Web Dashboard{% endif %}
+
+### SMS Provider
+- **Primary:** {{ sms_provider_label | default(sms_provider_primary) }}
+{% if sms_provider_fallback and sms_provider_fallback != "none" %}- **Fallback:** {{ sms_provider_fallback }}{% endif %}
+{% if needs_usb_modem %}- **USB Modem:** Local SIM via AT commands (offline-capable){% endif %}
+
+### Database
+- **Engine:** {{ db_engine_label | default(database_engine) }}
+- **Location:** {{ database_location | default("local") }}
+- **Redis:** {{ "Yes" if needs_redis else "No" }}
+
+### Environment
+- **Connectivity:** {{ connectivity_label | default(connectivity_profile) }}
+- **Power:** {{ power_label | default(power_profile) }}
+- **Anti-duplicate:** {{ anti_dup_level | default("standard_6_layer") }}
+- **Compliance:** {{ compliance_label | default("Basic") }}
+
+### Features
+{% if needs_payments %}- Payments ({{ payment_providers | join(", ") }}){% endif %}
+{% if needs_mpesa %}- M-Pesa integration{% endif %}
+{% if needs_campaigns %}- Campaign engine{% endif %}
+{% if needs_segmentation %}- Customer segmentation{% endif %}
+{% if needs_loyalty %}- Loyalty points{% endif %}
+{% if needs_credit %}- Credit / layaway tracking{% endif %}
+{% if needs_appointments %}- Appointment booking{% endif %}
+{% if needs_callback %}- Callback requests{% endif %}
+{% if needs_hardship %}- Hardship / extension workflow{% endif %}
+{% if needs_business_hours %}- Business hours awareness{% endif %}
+{% if needs_quiet_hours %}- Quiet hours{% endif %}
+{% if needs_audit_trail %}- Audit trail{% endif %}
+{% if needs_pii_masking %}- PII masking{% endif %}
+{% if needs_cost_tracking %}- SMS cost tracking{% endif %}
+{% if needs_usb_modem %}- USB GSM modem{% endif %}
+{% if needs_gpio %}- GPIO / hardware integration{% endif %}
+
+---
+
+## 2. Service Structure
+
+Produce the complete directory structure:
+
+```
+{{ project_name | default("hermes-agent") }}/
+├── prd/
+│   └── PRODUCT_REQUIREMENTS.md
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── DEPLOYMENT.md
+{% if needs_audit_trail %}│   ├── SECURITY.md{% endif %}
+{% if needs_mpesa %}│   ├── MPESA_SETUP.md{% endif %}
+{% if needs_usb_modem %}│   ├── USB_MODEM_SETUP.md{% endif %}
+{% if conn_offline_capable %}│   ├── POWER_RECOVERY.md{% endif %}
+│   └── API.md
+├── api/
+│   ├── __init__.py
+│   ├── main.py                    # FastAPI app entrypoint
+│   ├── routers/
+│   │   ├── __init__.py
+│   │   ├── health.py              # GET /health
+│   │   ├── admin.py                # Admin API (CRUD, dashboard)
+{% if needs_sms %}│   │   ├── webhooks_sms.py        # SMS provider webhooks{% endif %}
+{% if needs_payments %}│   │   ├── webhooks_payments.py  # Payment webhooks{% endif %}
+{% if needs_mpesa %}│   │   ├── webhooks_mpesa.py     # M-Pesa callbacks{% endif %}
+{% if needs_campaigns %}│   │   ├── campaigns.py         # Campaign CRUD{% endif %}
+│   │   └── customers.py           # Customer CRUD
+├── workers/
+│   ├── __init__.py
+│   ├── celery_app.py              # Celery app + beat schedule
+│   ├── reminders.py               # Reminder engine tasks
+│   ├── sms.py                     # SMS send tasks
+{% if needs_payments %}│   ├── payments.py              # Payment reconciliation{% endif %}
+{% if needs_campaigns %}│   ├── campaigns.py            # Campaign dispatch{% endif %}
+│   ├── system.py                  # Health, connectivity, stuck messages
+{% if conn_offline_capable %}│   ├── backlog.py              # Backlog flush{% endif %}
+{% if needs_cost_tracking %}│   └── reports.py              # Cost reports{% endif %}
+├── domain/
+│   ├── __init__.py
+│   ├── models.py                  # SQLAlchemy models (all tables)
+│   ├── schemas.py                 # Pydantic schemas (request/response)
+│   ├── reminder_engine.py         # Reminder rules engine
+{% if needs_payments %}│   ├── payment_matcher.py       # Payment matching logic{% endif %}
+{% if needs_callback %}│   ├── callback_queue.py        # Callback workflow{% endif %}
+{% if needs_hardship %}│   ├── hardship_queue.py        # Hardship workflow{% endif %}
+{% if needs_loyalty %}│   ├── loyalty.py               # Loyalty points logic{% endif %}
+{% if needs_credit %}│   └── credit.py                # Credit/layaway logic{% endif %}
+├── adapters/
+│   ├── __init__.py
+│   ├── base.py                    # Abstract SMSAdapter, PaymentAdapter
+{% if needs_sms %}│   ├── {{ sms_provider_primary }}.py   # Primary SMS adapter{% endif %}
+{% if sms_provider_fallback and sms_provider_fallback != "none" %}
+│   ├── {{ sms_provider_fallback }}.py   # Fallback SMS adapter{% endif %}
+{% if needs_mpesa %}│   ├── mpesa.py                 # M-Pesa Daraja adapter{% endif %}
+{% if needs_usb_modem %}│   ├── usb_modem.py             # AT command modem adapter{% endif %}
+├── infra/
+│   ├── __init__.py
+│   ├── database.py                # Engine, session, base
+│   ├── settings.py                # Pydantic Settings (env config)
+│   ├── redis_client.py            # Redis connection
+{% if needs_audit_trail %}│   ├── audit.py                 # Audit log module{% endif %}
+{% if needs_pii_masking %}│   └── masking.py               # PII masking utilities{% endif %}
+├── scheduler/
+│   └── beat_schedule.py           # Celery Beat schedule (or APScheduler)
+├── templates/
+│   ├── sms/                       # SMS message templates (.txt with Jinja2)
+│   └── campaigns/                 # Campaign message templates
+├── tests/
+│   ├── __init__.py
+│   ├── conftest.py                # Pytest fixtures
+│   ├── test_models.py
+│   ├── test_reminder_engine.py
+{% if needs_sms %}│   ├── test_sms_adapter.py{% endif %}
+{% if needs_payments %}│   ├── test_payment_reconciliation.py{% endif %}
+{% if needs_mpesa %}│   ├── test_mpesa.py{% endif %}
+{% if needs_campaigns %}│   ├── test_campaigns.py{% endif %}
+│   └── test_api.py
+├── alembic/
+│   ├── env.py
+│   └── versions/
+│       └── 001_initial_schema.py  # Initial migration (all tables)
+├── deploy/
+│   ├── Dockerfile                 # Multi-stage ARM64
+│   ├── docker-compose.yml
+{% if needs_redis %}│   ├── docker-compose.prod.yml   # Production overrides{% endif %}
+│   ├── postgresql.conf            # Tuned for Pi
+│   ├── *.service                  # systemd unit files
+{% if needs_usb_modem %}│   └── 99-gsm-modem.rules        # udev rule{% endif %}
+├── scripts/
+│   ├── seed_data.py               # Generate test data
+│   ├── import_customers.py        # CSV import
+│   └── demo.py                    # Demo script
+├── .env.example
+├── .gitignore
+├── pyproject.toml
+├── alembic.ini
+└── README.md
+```
+
+---
+
+## 3. Domain-Specific Sections
+
+{% if domain_type == "school" %}
+### School / Educational Institution
+- **Entities:** Students, Parents, Classes, Terms, Invoices (tuition)
+- **Reminder types:** Tuition due (14-day, 3-day, day-of, late notice)
+- **Inbound keywords:** `BALANCE` (tuition balance), `PAY` (payment info), `ABSENT` (report absence)
+- **Parent communication:** Parents are the SMS recipients (not students)
+- **Term-based:** Invoices tied to academic terms/semesters
+{% elif domain_type == "clinic" %}
+### Clinic / Medical Practice
+- **Entities:** Patients, Appointments, Doctors, Medication Schedules
+- **Reminder types:** Appointment (24h, 2h ahead), Medication adherence
+- **Inbound keywords:** `BOOK` (schedule appointment), `CANCEL`, `RESULTS` (test results ready)
+{% if "hipaa" in (compliance_framework or []) %}
+- **HIPAA compliance:** All patient data is PHI — encryption required
+{% endif %}
+{% elif domain_type == "retail" %}
+### Retail Shop
+- **Entities:** Customers, Products, Purchases, Invoices
+- **Reminder types:** Credit balance due, layaway payment due
+- **Inbound keywords:** `BALANCE`, `POINTS` (loyalty), `PROMO` (opt into campaigns)
+- **Campaigns:** Promotional SMS to segments (VIP, dormant, new)
+{% if needs_loyalty %}- **Loyalty:** Points accrual on purchase, tier upgrades{% endif %}
+{% if needs_credit %}- **Credit/layaway:** Installment tracking, balance reminders{% endif %}
+{% elif domain_type == "salon" %}
+### Salon / Spa / Service Business
+- **Entities:** Customers, Services, Appointments, Stylists
+- **Reminder types:** Appointment (24h, 2h ahead), loyalty points
+- **Inbound keywords:** `BOOK`, `CANCEL`, `SERVICES` (list services)
+{% if needs_loyalty %}- **Loyalty:** Points for repeat visits{% endif %}
+{% elif domain_type == "farm" %}
+### Farm / Agriculture Cooperative
+- **Entities:** Members, Plots, Crops, Harvest Schedules, Market Prices
+- **Reminder types:** Crop schedule reminders, weather alerts, market price updates
+- **Inbound keywords:** `PRICE` (market prices), `WEATHER`, `SCHEDULE`
+- **Group communication:** Broadcast to cooperative members
+{% elif domain_type == "ngo" %}
+### NGO / Nonprofit
+- **Entities:** Beneficiaries, Field Workers, Programs, Surveys
+- **Reminder types:** Program schedule, survey reminders, distribution notices
+- **Inbound keywords:** `SURVEY`, `FIELD` (field worker check-in)
+- **Bulk SMS:** Beneficiary announcements
+{% elif domain_type == "church" %}
+### Church / Religious Organization
+- **Entities:** Members, Events, Donations, Groups
+- **Reminder types:** Service/event reminders, donation acknowledgments
+- **Inbound keywords:** `EVENT`, `GIVE` (donation info), `PRAYER` (prayer request)
+- **Groups:** Ministry groups, youth, women's fellowship
+{% elif domain_type == "property" %}
+### Property Management / Real Estate
+- **Entities:** Tenants, Properties, Units, Lease Agreements, Rent Invoices
+- **Reminder types:** Rent due (14-day, 3-day, day-of, late notice)
+- **Inbound keywords:** `BALANCE` (rent balance), `MAINTENANCE` (submit request), `LEASE` (lease info)
+- **Maintenance:** Tenant can text to report maintenance issues
+{% elif domain_type == "logistics" %}
+### Logistics / Delivery
+- **Entities:** Customers, Orders, Drivers, Deliveries
+- **Reminder types:** Delivery scheduled, out-for-delivery, delivery confirmation
+- **Inbound keywords:** `TRACK`, `CONFIRM` (delivery confirmation), `RESCHEDULE`
+- **Driver coordination:** SMS dispatch to drivers
+{% elif domain_type == "government" %}
+### Government / Public Sector
+- **Entities:** Citizens, Services, Notifications
+- **Reminder types:** Service appointment, document ready, public health alerts
+- **Inbound keywords:** `STATUS`, `APPOINTMENT`
+- **Bulk SMS:** Public health alerts, service outage notifications
+{% else %}
+### Custom Domain
+- **Entities:** Define based on: {{ domain_description | default("No description provided") }}
+- **Reminder types:** Configurable via the reminder engine
+- **Inbound keywords:** Configurable via admin API
+{% endif %}
+
+---
+
+## 4. Database Migrations
+
+Produce an Alembic initial migration (`001_initial_schema.py`) creating all tables:
+
+### Core Tables
+- `customers` — id, name, phone_number (UNIQUE), preferred_language, opted_out, opted_out_at, tags (JSONB), created_at, updated_at
+{% if multi_tenant %}- All tables include `tenant_id` column with FK to `tenants` table{% endif %}
+- `outbox_messages` — id, message_key (UNIQUE), recipient, body, status, message_type, priority, created_at, sent_at
+- `inbound_messages` — id, sender, body, keyword, provider_event_id (UNIQUE), received_at
+- `audit_log` — id, event_type, entity_type, entity_id, actor, details (JSONB), created_at
+
+{% if needs_payments %}
+### Payment Tables
+- `payments` — id, provider_reference (UNIQUE), provider, amount, sender_phone, account_reference, customer_id, invoice_id, status, raw_payload (JSONB), created_at
+- `invoices` — id, customer_id, invoice_number (UNIQUE), amount, status, due_date, paid_at
+{% endif %}
+
+{% if needs_campaigns %}
+### Campaign Tables
+- `campaigns` — id, name, message_template, segment_id, scheduled_at, status, metrics
+- `campaign_delivery_log` — campaign_id, customer_id, message_id, sent_at
+{% endif %}
+
+{% if needs_segmentation %}
+### Segment Tables
+- `customer_segments` — id, name, segment_type, rules (JSONB)
+- `segment_membership` — segment_id, customer_id (for static segments)
+{% endif %}
+
+{% if needs_loyalty %}
+### Loyalty Tables
+- `loyalty_accounts` — customer_id, points_balance, lifetime_points, tier
+- `loyalty_transactions` — id, customer_id, points, reason, reference_id
+{% endif %}
+
+{% if needs_credit %}
+### Credit Tables
+- `credit_accounts` — customer_id, balance, credit_limit, next_payment_due
+{% endif %}
+
+{% if needs_appointments %}
+### Appointment Tables
+- `appointments` — id, customer_id, service, scheduled_at, status, reminders_sent
+{% endif %}
+
+{% if needs_callback %}
+### Callback Tables
+- `callback_requests` — id, customer_id, requested_at, status, assigned_to, sla_deadline
+{% endif %}
+
+{% if needs_hardship %}
+### Hardship Tables
+- `hardship_requests` — id, customer_id, requested_at, status, reviewed_by, new_terms
+{% endif %}
+
+---
+
+## 5. Environment Configuration
+
+Produce a complete `.env.example` with all required variables (see the env_example.j2 template for the full list). Key sections:
+
+- App config (timezone, currency, languages, admin token)
+{% if needs_sms %}- SMS provider config ({{ sms_provider_label | default(sms_provider_primary) }}){% endif %}
+{% if needs_mpesa %}- M-Pesa config (Daraja API credentials){% endif %}
+- Database config (URL, pool size)
+{% if needs_redis %}- Redis config (URL, password){% endif %}
+{% if needs_payments %}- Payment provider config{% endif %}
+{% if needs_cost_tracking %}- SMS cost tracking (daily budget, cost per segment){% endif %}
+
+---
+
+## 6. SMS Provider Abstraction
+
+Produce the `adapters/base.py` abstract interface and the concrete implementation for {{ sms_provider_label | default(sms_provider_primary) }}:
+
+```python
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+@dataclass
+class SMSResult:
+    status: str  # "sent", "failed", "pending"
+    provider: str
+    message_id: str | None = None
+    error: str | None = None
+
+class SMSAdapter(ABC):
+    @abstractmethod
+    async def send(self, to: str, message: str) -> SMSResult:
+        ...
+
+    @abstractmethod
+    async def check_health(self) -> dict:
+        ...
+```
+
+{% if needs_usb_modem %}Also produce the `USBModemAdapter` (see prompt 14) that uses the same interface.{% endif %}
+
+---
+
+## 7. Reminder Engine
+
+Produce the `domain/reminder_engine.py` with the full rules engine (see prompt 03). The engine must:
+- Generate candidates based on {{ features_reminders | join(", ") if features_reminders else "no reminder types selected" }}
+- Apply suppression rules (paid, opted out, quiet hours)
+- Generate deterministic message keys
+- Insert into the outbox idempotently
+
+---
+
+{% if needs_payments %}
+## 8. Payment Stub
+
+Produce a `payments/` module with:
+- Payment webhook handlers (see prompt 06)
+{% if needs_mpesa %}- M-Pesa adapter and OAuth (see prompt 11){% endif %}
+- Payment matching (strategy: {{ payment_matching_strategy | default("phone_number") }})
+- Confirmation SMS after payment
+- Idempotent processing (UNIQUE on provider_reference)
+
+If no real payment provider credentials are available, include a **mock provider** for development that simulates webhook callbacks via a CLI command.
+{% endif %}
+
+---
+
+{% if needs_callback or needs_hardship %}
+## 9. Callback / Hardship Modules
+
+{% if needs_callback %}
+### Callback Module
+- `POST /api/callbacks` — Create callback request
+- `GET /api/callbacks` — List pending callbacks
+- `POST /api/callbacks/{id}/assign` — Assign to staff
+- SLA timer: Escalate if not called back within 2 hours (configurable)
+{% endif %}
+
+{% if needs_hardship %}
+### Hardship Module
+- `POST /api/hardship` — Create hardship request
+- `GET /api/hardship` — List pending requests
+- `POST /api/hardship/{id}/approve` — Approve with new terms
+- `POST /api/hardship/{id}/reject` — Reject with reason
+{% endif %}
+{% endif %}
+
+---
+
+## 10. Tests
+
+Produce tests covering:
+
+### Unit Tests
+- Model creation and validation
+- Reminder engine candidate generation
+- Suppression rules (paid, opted out, quiet hours)
+- Message key generation (deterministic, no duplicates)
+- Phone number normalization
+{% if needs_payments %}- Payment matching (phone, account ref, amount){% endif %}
+{% if needs_mpesa %}- M-Pesa callback parsing{% endif %}
+{% if needs_campaigns %}- Campaign frequency cap enforcement{% endif %}
+
+### Integration Tests
+- End-to-end SMS send flow (outbox → adapter → status update)
+- Inbound webhook → keyword parse → response
+{% if needs_payments %}- Payment webhook → match → confirmation SMS{% endif %}
+- Idempotency: Re-running a task produces no duplicates
+- Quiet hours deferral
+
+### Test Fixtures (`conftest.py`)
+- In-memory SQLite database for tests
+- Mock SMS adapter (captures sends without calling real API)
+{% if needs_payments %}- Mock payment provider{% endif %}
+- Seed data fixtures (customers, invoices, appointments)
+
+---
+
+## 11. Seed Data
+
+Produce `scripts/seed_data.py` that generates realistic test data:
+
+- 20 customers with varied attributes (some opted out, some with outstanding invoices)
+{% if needs_payments %}- 10 invoices (some paid, some unpaid, some overdue){% endif %}
+{% if needs_appointments %}- 5 appointments (some upcoming, some past){% endif %}
+{% if needs_campaigns %}- 2 campaigns (one completed, one draft){% endif %}
+{% if needs_segmentation %}- 3 segments (VIP, At-Risk, New){% endif %}
+{% if needs_loyalty %}- Loyalty accounts with varied point balances{% endif %}
+
+All phone numbers should use the test range `+254700000XXX`.
+
+---
+
+## 12. Run Instructions
+
+Produce a `README.md` with step-by-step instructions:
+
+```bash
+# 1. Clone and enter
+git clone <repo-url> {{ project_name | default("hermes-agent") }}
+cd {{ project_name | default("hermes-agent") }}
+
+# 2. Create virtual environment
+python -m venv .venv
+source .venv/bin/activate
+
+# 3. Install dependencies
+pip install -e ".[dev]"
+
+# 4. Configure environment
+cp .env.example .env
+# Edit .env with your credentials
+
+# 5. Run database migrations
+alembic upgrade head
+
+# 6. Seed test data
+python scripts/seed_data.py
+
+# 7. Start the stack (Docker)
+docker compose up -d
+
+# 8. Or run locally (development)
+uvicorn api.main:app --reload
+celery -A workers.celery_app worker -l info
+{% if needs_redis %}celery -A workers.celery_app beat -l info{% endif %}
+
+# 9. Verify
+curl http://localhost:8000/health
+```
+
+---
+
+## 13. Demo Script
+
+Produce `scripts/demo.py` that demonstrates the system end-to-end:
+
+1. Show the health endpoint
+2. List seeded customers
+3. Trigger the reminder engine manually
+4. Show outbox messages generated
+5. {% if needs_payments %}Simulate a payment webhook → show confirmation SMS generated{% endif %}
+6. {% if needs_sms %}Show an inbound SMS (keyword: `BALANCE`) → show response{% endif %}
+7. Show the audit log entries
+
+---
+
+## Deliver
+
+Produce the **complete MVP scaffold** as described above. Every file should be real, runnable code — not pseudocode or stubs. Specifically:
+
+1. **`pyproject.toml`** — All dependencies (FastAPI, Celery, SQLAlchemy, Alembic, Redis{% if needs_sms %}, {{ sms_provider_primary }} SDK{% endif %}{% if needs_mpesa %}, httpx{% endif %}{% if needs_usb_modem %}, pyserial{% endif %}, Pydantic, pytest)
+
+2. **`api/main.py`** — FastAPI app with all routers mounted, CORS, error handlers, startup/shutdown events
+
+3. **`domain/models.py`** — All SQLAlchemy models (every table from Section 4)
+
+4. **`alembic/versions/001_initial_schema.py`** — Initial migration creating all tables
+
+5. **`infra/settings.py`** — Pydantic Settings loading from `.env`
+
+6. **`adapters/base.py`** + **`adapters/{{ sms_provider_primary }}.py`** — SMS adapter interface and concrete implementation
+
+7. **`domain/reminder_engine.py`** — Complete reminder engine with candidate generation, suppression, dedup
+
+8. **`workers/celery_app.py`** — Celery app with beat schedule
+
+9. **`workers/sms.py`** — SMS send task with retry + DLQ
+
+10. **`api/routers/health.py`** — Health endpoint returning scheduler + queue status
+
+{% if needs_payments %}11. **`adapters/mpesa.py`** or payment adapter + **`api/routers/webhooks_payments.py`**{% endif %}
+{% if needs_callback %}12. **`domain/callback_queue.py`** + **`api/routers/callbacks.py`**{% endif %}
+{% if needs_hardship %}13. **`domain/hardship_queue.py`** + **`api/routers/hardship.py`**{% endif %}
+
+14. **`tests/conftest.py`** + at least 3 test files
+
+15. **`scripts/seed_data.py`** — Realistic test data
+
+16. **`scripts/demo.py`** — End-to-end demo script
+
+17. **`.env.example`** — Complete environment template
+
+18. **`Dockerfile`** — Multi-stage ARM64 build
+
+19. **`docker-compose.yml`** — All services
+
+20. **`README.md`** — Run instructions
+
+The scaffold must be immediately runnable: `docker compose up` should start the system, `alembic upgrade head` should create the schema, and `python scripts/seed_data.py` should populate test data.

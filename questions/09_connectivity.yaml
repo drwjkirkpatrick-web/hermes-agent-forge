@@ -1,0 +1,72 @@
+# ==============================================================================
+# Question Bank: Connectivity Profile
+# Determines network reliability expectations.
+# Answers feed into: architecture prompt, offline resilience, deployment
+# ==============================================================================
+
+category: connectivity
+label: "Connectivity Profile"
+description: "How reliable is the internet at the deployment site?"
+
+questions:
+
+  - id: connectivity_profile
+    text: "How would you describe internet connectivity at the deployment site?"
+    type: single_choice
+    required: true
+    choices:
+      - value: always_online
+        label: "Always online (stable broadband/fiber)"
+        hint: "Can assume cloud APIs are always reachable"
+      - value: mostly_online
+        label: "Mostly online (occasional brief outages)"
+        hint: "Need retry logic and basic resilience"
+      - value: intermittent
+        label: "Intermittent (rural 3G/4G, frequent drops)"
+        hint: "Need offline-first: local queue, connectivity watcher, backlog flush"
+      - value: mostly_offline
+        label: "Mostly offline (very limited connectivity)"
+        hint: "System must operate for days without internet, sync when available"
+      - value: fully_offline
+        label: "Fully offline (no internet at all)"
+        hint: "USB modem only — no cloud APIs. All processing local."
+    feeds_into: [architecture, deployment, connectivity]
+
+  - id: connectivity_check_interval
+    text: "How often should the system check connectivity?"
+    type: single_choice
+    required: false
+    depends_on:
+      connectivity_profile: [mostly_online, intermittent, mostly_offline]
+    choices:
+      - value: "10"
+        label: "Every 10 seconds"
+        hint: "Responsive but uses some bandwidth"
+      - value: "30"
+        label: "Every 30 seconds"
+        hint: "Balanced — recommended for intermittent sites"
+      - value: "60"
+        label: "Every 60 seconds"
+        hint: "Low bandwidth — for mostly offline sites"
+      - value: "300"
+        label: "Every 5 minutes"
+        hint: "Minimal checking — for sites with long offline periods"
+    feeds_into: [connectivity]
+
+  - id: backlog_flush_strategy
+    text: "When connectivity returns, how should the backlog be flushed?"
+    type: single_choice
+    required: false
+    depends_on:
+      connectivity_profile: [intermittent, mostly_offline, fully_offline]
+    choices:
+      - value: immediate
+        label: "Send all pending immediately"
+        hint: "Fastest — but may hit rate limits if backlog is large"
+      - value: throttled
+        label: "Throttled (send N per second)"
+        hint: "Respects provider rate limits — recommended"
+      - value: prioritized
+        label: "Prioritized (urgent first, then chronological)"
+        hint: "Send payment confirmations first, then reminders, then promos"
+    feeds_into: [connectivity, architecture]

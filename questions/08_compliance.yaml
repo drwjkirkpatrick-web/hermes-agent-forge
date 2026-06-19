@@ -1,0 +1,79 @@
+# ==============================================================================
+# Question Bank: Compliance & Regulation
+# Determines regulatory framework for data protection.
+# Answers feed into: security prompt, data model, audit logging
+# ==============================================================================
+
+category: compliance
+label: "Compliance & Regulation"
+description: "What regulatory framework applies to the data?"
+
+questions:
+
+  - id: compliance_framework
+    text: "Which compliance framework(s) apply to your data?"
+    type: multi_choice
+    required: true
+    choices:
+      - value: kenya_dpa
+        label: "Kenya Data Protection Act (2019)"
+        hint: "Consent, opt-out, retention limits, data minimization"
+      - value: gdpr
+        label: "GDPR (EU)"
+        hint: "If serving EU residents"
+      - value: ferpa
+        label: "FERPA (US student records)"
+        hint: "If handling US student data"
+      - value: hipaa
+        label: "HIPAA (US health data)"
+        hint: "If handling US patient data — requires BAA, encryption"
+      - value: ccpa
+        label: "CCPA (California)"
+        hint: "If serving California residents"
+      - value: ndpr
+        label: "NDPR (Nigeria Data Protection Regulation)"
+        hint: "Nigeria's data protection framework"
+      - value: popi
+        label: "POPIA (South Africa)"
+        hint: "Protection of Personal Information Act"
+      - value: none
+        label: "None / Not applicable"
+        hint: "Minimal compliance — basic opt-out only"
+    feeds_into: [security, data_model, architecture]
+
+  - id: needs_audit_trail
+    text: "Do you need an immutable audit trail of all actions?"
+    type: boolean
+    required: true
+    default: true
+    hint: "Append-only log of all sends, payments, config changes — recommended for compliance"
+    feeds_into: [security, data_model]
+
+  - id: data_retention_days
+    text: "How long should customer data be retained?"
+    type: single_choice
+    required: false
+    choices:
+      - value: "90"
+        label: "90 days"
+      - value: "180"
+        label: "180 days (6 months)"
+        hint: "Kenya DPA recommended minimum for opted-out data"
+      - value: "365"
+        label: "365 days (1 year)"
+      - value: "1095"
+        label: "3 years"
+      - value: "2555"
+        label: "7 years"
+        hint: "Common for financial/medical records"
+      - value: indefinite
+        label: "Indefinite (until manually deleted)"
+    feeds_into: [security, data_model]
+
+  - id: needs_pii_masking
+    text: "Should PII (names, phone numbers) be masked in logs and admin views?"
+    type: boolean
+    required: false
+    default: true
+    hint: "Shows partial data like '0712***456' in logs — protects customer privacy"
+    feeds_into: [security, data_model]

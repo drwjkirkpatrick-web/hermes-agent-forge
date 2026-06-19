@@ -1,0 +1,355 @@
+{# prd.md.j2
+   Product Requirements Document template.
+
+   Auto-generates a PRD from the interview answers. Rendered by
+   PromptGenerator._generate_prd() with project_name passed explicitly.
+
+   Variables used:
+     - project_name (passed explicitly by generator)
+     - organization_name, domain_type, domain_description
+     - hardware_platform, comm_channels, sms_provider_primary, database_engine
+     - connectivity_profile, power_profile, timezone, currency, languages
+     - compliance_framework, data_retention_days, multi_tenant
+     - All feature flags (needs_sms, needs_payments, needs_mpesa, etc.)
+     - Derived labels (sms_provider_label, db_engine_label, domain_type_label,
+       connectivity_label, power_label, compliance_label, languages_labels)
+#}
+# Product Requirements Document
+
+## {{ project_name | default("Hermes Agent") }}
+
+**Organization:** {{ organization_name | default("N/A") }}
+**Document Version:** 1.0
+**Date:** {{ current_date if current_date is defined else "Auto-generated" }}
+
+---
+
+## 1. Purpose
+
+{{ domain_description | default("An SMS-based customer engagement agent deployed on edge hardware (Raspberry Pi), serving " ~ organization_name ~ " by automating reminders, payments, and two-way customer communication.") }}
+
+### Goals
+- Automate customer communication via SMS, reducing manual effort
+- Enable payment collection and reconciliation for {{ currency | default("KES") }}
+- Operate reliably on edge hardware ({{ hardware_platform }}) with {{ connectivity_label | default(connectivity_profile) }} connectivity
+- Maintain compliance with {{ compliance_label | default("basic data protection") }}
+
+### Non-Goals
+- Mobile app development (the system is SMS-first)
+- Real-time analytics dashboards (beyond basic monitoring)
+- Complex workflow engines (focus on the core reminder → payment → confirmation loop)
+
+---
+
+## 2. Architecture
+
+### Deployment Topology
+
+The system runs on a single **{{ hardware_platform }}** (ARM64) as a set of Docker containers:
+
+| Component | Technology | Role |
+|-----------|-----------|------|
+| Web Framework | FastAPI | REST API, webhooks, admin endpoints |
+| Task Queue | Celery | Background jobs (reminders, sends, reconciliation) |
+| Scheduler | Celery Beat | Periodic job scheduling |
+| Broker | Redis | Celery message broker + cache |
+| Database | {{ db_engine_label | default(database_engine) }} | State, outbox, audit log |
+| SMS Gateway | {{ sms_provider_label | default(sms_provider_primary) }} | Message delivery |
+{% if needs_payments %}| Payments | {{ payment_providers | join(", ") }} | Payment collection |{% endif %}
+| Deployment | Docker Compose | Containerized deployment on ARM64 |
+
+### Key Architecture Principles
+
+1. **Transactional Outbox Pattern** — every send decision is persisted before dispatch
+2. **Worker Row Locking** — `SELECT ... FOR UPDATE SKIP LOCKED` for safe concurrent processing
+3. **State Machine** — messages follow: `pending → sending → sent → delivered`
+4. **Reconciliation Loop** — background job resolves unknown delivery states
+5. **Audit Trail** — every action logged immutably
+{% if conn_offline_capable %}6. **Offline-First** — all critical processing happens locally; messages queue during outages{% endif %}
+
+### Communication Channels
+
+The agent communicates with customers via:
+{% if needs_sms %}- **SMS** (primary — universal reach, no internet required on customer end){% endif %}
+{% if needs_telegram %}- **Telegram** (rich messaging for smartphone users){% endif %}
+{% if needs_whatsapp %}- **WhatsApp Business** (popular messaging app){% endif %}
+{% if needs_ussd %}- **USSD** (session-based interactive menus){% endif %}
+{% if needs_voice %}- **Voice/IVR** (for users who prefer voice){% endif %}
+{% if needs_email %}- **Email** (admin notifications){% endif %}
+{% if needs_api %}- **REST API / Web Dashboard** (admin management){% endif %}
+
+---
+
+## 3. Tech Stack
+
+| Category | Technology | Version |
+|----------|-----------|---------|
+| Language | Python | 3.12+ |
+| Web Framework | FastAPI | 0.110+ |
+| ORM | SQLAlchemy | 2.0+ |
+| Migrations | Alembic | 1.13+ |
+| Task Queue | Celery | 5.3+ |
+| Broker | Redis | 7+ |
+| Database | {{ db_engine_label | default(database_engine) }} | {% if db_is_postgresql %}16+{% elif db_is_mysql %}8+{% elif db_is_sqlite %}3.45+{% endif %} |
+| HTTP Client | httpx | 0.27+ |
+| Testing | pytest | 8+ |
+| Linting | ruff | 0.4+ |
+| Formatting | black | 24+ |
+| Containerization | Docker | 24+ |
+| CI/CD | {{ ci_cd | default("none") }} | — |
+
+### Hardware
+
+- **Platform:** {{ hardware_platform }}
+- **Architecture:** ARM64 (aarch64)
+- **Storage:** {{ storage_type | default("sd_card") }}
+- **Power:** {{ power_label | default(power_profile) }}
+- **Connectivity:** {{ connectivity_label | default(connectivity_profile) }}
+
+---
+
+## 4. Features
+
+### Core Features
+
+{% if needs_sms %}
+#### SMS Engine
+- Outbound SMS sending via {{ sms_provider_label | default(sms_provider_primary) }}
+- Inbound SMS webhook handler for keyword parsing
+- Two-way SMS communication
+{% if needs_cost_tracking %}- Per-message cost tracking with daily budget caps ({{ currency | default("KES") }}){% endif %}
+{% if needs_usb_modem %}- USB GSM modem support for offline SMS via local SIM{% endif %}
+{% endif %}
+
+{% if features_reminders %}
+#### Reminder Engine
+The following reminder types are supported:
+{% for reminder in features_reminders %}
+- {{ reminder }}{% endfor %}
+
+Daily reminder sweep runs at 06:00 {{ timezone | default("Africa/Nairobi") }}.
+{% endif %}
+
+{% if needs_business_hours %}
+#### Business Hours
+- Messages scheduled outside operating hours are deferred to the next business day
+- Configurable per day of week
+{% endif %}
+
+{% if needs_quiet_hours %}
+#### Quiet Hours
+- No SMS during quiet hours (default: 21:00–07:00 {{ timezone | default("Africa/Nairobi") }})
+- Messages queued during quiet hours are held until the window opens
+{% endif %}
+
+### Payment Features
+
+{% if needs_payments %}
+#### Payment Processing
+- Payment providers: {{ payment_providers | join(", ") }}
+- Reconciliation mode: {{ payment_reconciliation_mode | default("webhook") }}
+- Matching strategy: {{ payment_matching_strategy | default("phone_number") }}
+- Idempotent payment processing (no double-crediting)
+- Confirmation SMS after successful payment
+{% if needs_mpesa %}
+#### M-Pesa Integration
+- STK Push and/or C2B integration via Safaricom Daraja API
+- OAuth token management with caching
+- Webhook handlers for callbacks
+{% endif %}
+{% endif %}
+
+### Advanced Features
+
+{% if needs_campaigns %}
+#### Campaign Engine
+- Bulk promotional SMS to customer segments
+- Frequency caps (per day/week/month)
+- Campaign-specific deduplication
+- Campaign metrics (delivery rate, opt-out rate)
+{% endif %}
+
+{% if needs_segmentation %}
+#### Customer Segmentation
+- Static segments (manually assigned)
+- Dynamic segments (rule-based, evaluated at query time)
+- Segment-targeted campaigns
+{% endif %}
+
+{% if needs_loyalty %}
+#### Loyalty Points
+- Points accrual on purchases
+- Tier system (bronze, silver, gold, platinum)
+- Points balance SMS updates
+{% endif %}
+
+{% if needs_credit %}
+#### Credit / Layaway Tracking
+- Outstanding balance tracking
+- Installment payment schedules
+- Due date reminders
+- Credit limit enforcement
+{% endif %}
+
+{% if needs_appointments %}
+#### Appointment Booking
+- SMS-based appointment booking (BOOK keyword)
+- Appointment reminders (24h and 2h ahead)
+- Confirmation and rescheduling
+{% endif %}
+
+{% if needs_callback %}
+#### Callback Requests
+- Customers text CALL to request staff callback
+- Callback queue with SLA timers
+- Escalation if SLA is breached
+{% endif %}
+
+{% if needs_hardship %}
+#### Hardship / Extension Workflow
+- Customers text EXTENSION to request payment terms
+- Staff review and approval workflow
+- Credit terms modification
+{% endif %}
+
+---
+
+## 5. Compliance
+
+### Regulatory Framework
+
+{{ compliance_label | default("Basic data protection") }}
+
+{% set frameworks = compliance_framework or [] %}
+{% if frameworks %}
+The following compliance frameworks apply:
+{% for fw in frameworks %}
+{% if fw == "kenya_dpa" %}- **Kenya Data Protection Act (2019)** — consent, opt-out, retention limits, data minimization
+{% elif fw == "gdpr" %}- **GDPR (EU)** — right to access, erasure, data processing register, 72-hour breach notification
+{% elif fw == "ferpa" %}- **FERPA (US student records)** — education record protections, consent for disclosure
+{% elif fw == "hipaa" %}- **HIPAA (US health data)** — PHI encryption, audit controls, BAA requirements
+{% elif fw == "ccpa" %}- **CCPA (California)** — right to know, delete, opt-out of sale
+{% elif fw == "ndpr" %}- **NDPR (Nigeria)** — consent, data minimization, retention, data subject rights
+{% elif fw == "popi" %}- **POPIA (South Africa)** — lawful processing, purpose specification, security safeguards
+{% endif %}
+{% endfor %}
+{% endif %}
+
+### Data Protection Measures
+
+- **Audit trail:** {{ "Enabled — immutable, append-only log of all actions" if needs_audit_trail else "Not enabled" }}
+- **PII masking:** {{ "Enabled — phone numbers and names masked in logs" if needs_pii_masking else "Not enabled" }}
+- **Data retention:** {{ data_retention_days | default("180") }} days (opted-out customer data is anonymized after retention period)
+- **Multi-tenant isolation:** {{ "Enabled — tenant_id on all tables" if multi_tenant else "Not applicable (single-tenant)" }}
+
+---
+
+## 6. Deployment
+
+### Deployment Method
+- **Method:** {{ deployment_method }}
+- **CI/CD:** {{ ci_cd | default("none") }}
+- **Monitoring:** {{ monitoring | join(", ") if monitoring else "none" }}
+- **Auto-update:** {{ "Enabled" if auto_update else "Disabled" }}
+- **Backup strategy:** {{ backup_strategy | default("none") }}
+
+### Pilot Plan
+{% if pilot_runbook %}
+A pilot deployment runbook will be produced with:
+- Pre-deployment checklist
+- Deployment steps
+- Post-deployment verification
+- Rollback plan
+- Go-live criteria
+{% else %}
+No pilot runbook is configured. Deployment will follow the standard instructions in the README.
+{% endif %}
+
+### Resilience
+
+{% if conn_offline_capable %}
+- **Offline-first:** The system operates during internet outages. Messages queue locally and flush when connectivity returns.
+- **Connectivity watcher:** Monitors internet status every {{ connectivity_check_interval | default("30") }} seconds
+- **Backlog flush:** {{ backlog_flush_strategy | default("throttled") }} strategy when connectivity returns
+{% endif %}
+
+{% if auto_recovery %}
+- **Auto-recovery:** systemd `Restart=always` on all services. PostgreSQL WAL replay for crash recovery.
+- **Stuck message reconciliation:** Background job resets stuck `sending` messages to `pending` after restart.
+{% endif %}
+
+{% if needs_solar_power or power_profile == "frequent_outages" or power_profile == "solar_primary" %}
+- **Power resilience:** {{ power_label | default(power_profile) }} — UPS{% if has_ups %} present{% else %} recommended{% endif %}, graceful shutdown on low battery, automatic restart on power return.
+{% endif %}
+
+---
+
+## 7. Roadmap
+
+### Phase 1: MVP (Weeks 1–4)
+- Architecture setup, Docker Compose, database schema
+- SMS sending via {{ sms_provider_label | default(sms_provider_primary) }}
+- Reminder engine (daily sweep)
+- Inbound SMS keyword parsing
+- Basic admin API
+
+### Phase 2: Payments (Weeks 5–8)
+{% if needs_payments %}
+- Payment provider integration ({{ payment_providers | join(", ") }})
+- Payment matching and reconciliation
+- Confirmation SMS
+- Payment webhook handlers
+{% else %}
+- No payment integration in scope
+{% endif %}
+
+### Phase 3: Advanced Features (Weeks 9–12)
+{% if needs_campaigns %}- Campaign engine with frequency caps{% endif %}
+{% if needs_segmentation %}- Customer segmentation{% endif %}
+{% if needs_loyalty %}- Loyalty points tracking{% endif %}
+{% if needs_credit %}- Credit/layaway balance reminders{% endif %}
+{% if needs_callback %}- Callback request workflow{% endif %}
+{% if needs_hardship %}- Hardship/extension workflow{% endif %}
+
+### Phase 4: Hardening (Weeks 13–14)
+- Security review and compliance controls
+{% if needs_audit_trail %}- Audit trail implementation{% endif %}
+{% if needs_pii_masking %}- PII masking in logs and admin views{% endif %}
+- Monitoring and alerting setup
+- Pilot deployment and testing
+
+### Phase 5: Deployment (Week 15)
+- Production deployment on {{ hardware_platform }}
+- Pilot run for 7 days
+- Go-live
+
+---
+
+## 8. Localization
+
+- **Timezone:** {{ timezone | default("Africa/Nairobi") }}
+- **Currency:** {{ currency | default("KES") }}
+- **Languages:** {{ languages_labels | join(", ") }}
+{% if is_bilingual %}
+- **Bilingual support:** SMS templates are defined per-language. Each customer has a preferred language.
+{% else %}
+- **Single language:** All communication in {{ languages_labels | join(", ") | default("English") }}.
+{% endif %}
+
+---
+
+## 9. Success Metrics
+
+| Metric | Target |
+|--------|--------|
+| SMS delivery rate | > 95% |
+| Payment reconciliation accuracy | 100% (no double-crediting) |
+| System uptime | > 99% (excluding planned maintenance) |
+| Reminder-to-payment conversion | Measured (baseline TBD) |
+| Daily SMS cost | < {{ currency | default("KES") }} 100/day |
+| Average message latency | < 30 seconds (online) |
+| Recovery time after power failure | < 5 minutes |
+
+---
+
+*This PRD was auto-generated by hermes-agent-forge from interview answers. Edit freely as requirements evolve.*

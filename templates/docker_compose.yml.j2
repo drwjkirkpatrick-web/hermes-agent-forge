@@ -1,0 +1,204 @@
+{# docker_compose.yml.j2
+   docker-compose.yml template.
+
+   Generates a production-ready Docker Compose file with services included
+   conditionally based on the interview answers. Only rendered when
+   deployment_method is docker_compose (checked by PromptGenerator).
+
+   Variables used:
+     - database_engine, database_location, needs_redis
+     - hardware_platform, timezone, project_name
+     - Derived: db_is_postgresql, db_is_mysql, db_is_local
+#}
+{# This template is only rendered when deploy_docker is True #}
+version: "3.9"
+
+services:
+  {# ─── FastAPI Application ──────────────────────────────────────────────── #}
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      platform: linux/arm64
+    container_name: {{ project_name | default("agent") }}-app
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=production
+      - TIMEZONE={{ timezone | default("Africa/Nairobi") }}
+    env_file:
+      - .env
+    depends_on:
+{% if db_is_local %}
+      db:
+        condition: service_healthy
+{% endif %}
+{% if needs_redis %}
+      redis:
+        condition: service_healthy
+{% endif %}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - agent-network
+
+  {# ─── Celery Worker ───────────────────────────────────────────────────── #}
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      platform: linux/arm64
+    container_name: {{ project_name | default("agent") }}-worker
+    restart: unless-stopped
+    command: celery -A workers.celery_app worker -l info --max-tasks-per-child=50 -Q reminders,sms_send,system{{ ",payments" if needs_payments }}{{ ",campaigns" if needs_campaigns }}
+    env_file:
+      - .env
+    depends_on:
+      app:
+        condition: service_healthy
+{% if needs_redis %}
+      redis:
+        condition: service_healthy
+{% endif %}
+    volumes:
+      - ./logs:/app/logs
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    networks:
+      - agent-network
+
+{% if needs_redis %}
+  {# ─── Celery Beat Scheduler ─────────────────────────────────────────────── #}
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      platform: linux/arm64
+    container_name: {{ project_name | default("agent") }}-beat
+    restart: unless-stopped
+    command: celery -A workers.celery_app beat -l info
+    env_file:
+      - .env
+    depends_on:
+      worker:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    networks:
+      - agent-network
+
+  {# ─── Redis ──────────────────────────────────────────────────────────────── #}
+  redis:
+    image: redis:7-alpine
+    platform: linux/arm64
+    container_name: {{ project_name | default("agent") }}-redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - agent-network
+{% endif %}
+
+{% if db_is_local %}
+  {# ─── Database ───────────────────────────────────────────────────────────── #}
+{% if db_is_postgresql %}
+  db:
+    image: postgres:16-alpine
+    platform: linux/arm64
+    container_name: {{ project_name | default("agent") }}-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=agent
+      - POSTGRES_PASSWORD=${DB_PASSWORD:-change...ES_DB=agent_db
+      - POSTGRES_INITDB_ARGS=--encoding=UTF-8 --locale=C
+      - TZ={{ timezone | default("Africa/Nairobi") }}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./deploy/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./backups:/backups
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - agent-network
+{% elif db_is_mysql %}
+  db:
+    image: mysql:8
+    platform: linux/arm64
+    container_name: {{ project_name | default("agent") }}-db
+    restart: unless-stopped
+    environment:
+      - MYSQL_ROOT_PASSWORD=${DB_ROOT_PASSWORD:-change...YSQL_USER=agent
+      - MYSQL_PASSWORD=${DB_PASSWORD:-change..._DB=agent_db
+      - TZ={{ timezone | default("Africa/Nairobi") }}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./backups:/backups
+    command: --default-authentication-plugin=mysql_native_password --innodb-buffer-pool-size=256M
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - agent-network
+{% elif database_engine == "sqlite" %}
+  {# SQLite runs in-process — no separate database container needed #}
+  {# The database file is stored in the mounted ./data volume #}
+{% endif %}
+{% endif %}
+
+{# ─── Volumes ─────────────────────────────────────────────────────────── #}
+volumes:
+{% if db_is_local and not db_is_sqlite %}
+  db-data:
+    driver: local
+{% endif %}
+{% if needs_redis %}
+  redis-data:
+    driver: local
+{% endif %}
+
+{# ─── Networks ──────────────────────────────────────────────────────────── #}
+networks:
+  agent-network:
+    driver: bridge

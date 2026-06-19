@@ -1,0 +1,863 @@
+{# 15_deployment_runbook.prompt.j2
+   Deployment + Pilot Runbook Prompt
+
+   Generates a prompt asking for the complete deployment runbook: Docker
+   Compose or bare metal setup, systemd service files, ARM64 build
+   instructions, CI/CD pipeline, monitoring, health checks, pilot checklist,
+   and troubleshooting guide.
+
+   Variables used:
+     - deployment_method, hardware_platform, storage_type, ci_cd, monitoring
+     - auto_update, pilot_runbook, power_profile, connectivity_profile, timezone
+     - needs_redis, database_engine, database_location, backup_strategy
+     - organization_name, project_name, domain_type
+     - Derived: deploy_docker, deploy_bare, deploy_k3s, db_is_local, conn_offline_capable
+#}
+You are a senior DevOps engineer designing the **Deployment and Pilot Runbook** for {{ organization_name | default("the organization") }}'s {{ domain_type_label | default(domain_type) }} agent. This system runs on a {{ hardware_platform }} (ARM64) and must be deployable by a single technician, recoverable from power/connectivity failures, and observable in production. The deployment method is **{{ deployment_method }}**.
+
+---
+
+## 1. Deployment Context
+
+- **Deployment method:** {{ deployment_method }}
+- **Hardware platform:** {{ hardware_platform }}
+- **Storage type:** {{ storage_type | default("sd_card") }}
+- **CI/CD:** {{ ci_cd | default("none") }}
+- **Monitoring:** {{ monitoring | join(", ") if monitoring else "none" }}
+- **Auto-update from Git:** {{ "Yes" if auto_update else "No" }}
+- **Pilot runbook required:** {{ "Yes" if pilot_runbook else "No" }}
+- **Power profile:** {{ power_label | default(power_profile) }}
+- **Connectivity profile:** {{ connectivity_label | default(connectivity_profile) }}
+- **Timezone:** {{ timezone | default("Africa/Nairobi") }}
+- **Database engine:** {{ db_engine_label | default(database_engine) }}
+- **Database location:** {{ database_location | default("local") }}
+- **Redis:** {{ "Yes" if needs_redis else "No" }}
+- **Backup strategy:** {{ backup_strategy | default("none") }}
+
+---
+
+{% if deploy_docker %}
+## 2. Docker Compose Setup
+
+### Prerequisites
+- Raspberry Pi OS 64-bit (or Ubuntu 22.04 ARM64) installed and updated
+- Docker Engine 24+ and Docker Compose v2 installed
+- Git repository cloned to `/opt/{{ project_name | default("hermes-agent") }}`
+- `.env` file configured (copy from `.env.example`)
+
+### Docker Compose File
+
+Produce a production-ready `docker-compose.yml` (see docker_compose.yml.j2 for the template). Key requirements:
+- All services use `--platform linux/arm64`
+- Memory limits per service (app: 512MB, worker: 384MB, redis: 128MB, db: 512MB)
+- Health checks for every service
+- Volumes for database persistence and logs
+- Restart policies: `restart: unless-stopped` on all services
+- Network isolation: `app-network` for internal communication
+
+### Initial Deployment Steps
+
+```bash
+# 1. SSH into the Pi
+ssh technician@<pi-ip>
+
+# 2. Clone the repository
+cd /opt
+git clone <repo-url> {{ project_name | default("hermes-agent") }}
+cd {{ project_name | default("hermes-agent") }}
+
+# 3. Configure environment
+cp .env.example .env
+nano .env  # Set all required values
+
+# 4. Build the Docker image (ARM64 native)
+docker compose build
+
+# 5. Start the database first
+docker compose up -d db
+# Wait for database to be healthy
+docker compose exec db pg_isready -U agent
+
+# 6. Run database migrations
+docker compose run --rm app alembic upgrade head
+
+# 7. Seed test data (optional, for pilot)
+docker compose run --rm app python scripts/seed_data.py
+
+# 8. Start all services
+docker compose up -d
+
+# 9. Verify
+docker compose ps
+curl http://localhost:8000/health
+```
+{% elif deploy_bare %}
+## 2. Bare Metal Setup
+
+### Prerequisites
+- Raspberry Pi OS 64-bit installed and updated
+- Python 3.12+ installed
+- PostgreSQL 16 (or chosen DB) installed and configured
+{% if needs_redis %}- Redis 7 installed and configured{% endif %}
+- Git repository cloned to `/opt/{{ project_name | default("hermes-agent") }}`
+
+### Installation Steps
+
+```bash
+# 1. Install system dependencies
+sudo apt update
+sudo apt install -y python3.12 python3.12-venv postgresql16{% if needs_redis %} redis-server{% endif %} git
+
+# 2. Clone the repository
+cd /opt
+git clone <repo-url> {{ project_name | default("hermes-agent") }}
+cd {{ project_name | default("hermes-agent") }}
+
+# 3. Create virtual environment
+python3.12 -m venv .venv
+source .venv/bin/activate
+
+# 4. Install Python dependencies
+pip install -e ".[prod]"
+
+# 5. Configure environment
+cp .env.example .env
+nano .env
+
+# 6. Create database
+sudo -u postgres createdb agent_db
+sudo -u postgres psql -c "CREATE USER agent WITH PASSWORD '***';"
+sudo -u postgres psql -c "GRANT ALL ON DATABASE agent_db TO agent;"
+
+# 7. Run migrations
+alembic upgrade head
+
+# 8. Install systemd services
+sudo cp deploy/agent-app.service /etc/systemd/system/
+sudo cp deploy/agent-worker.service /etc/systemd/system/
+{% if needs_redis %}sudo cp deploy/agent-beat.service /etc/systemd/system/{% endif %}
+sudo systemctl daemon-reload
+
+# 9. Enable and start services
+sudo systemctl enable agent-app agent-worker{% if needs_redis %} agent-beat{% endif %}
+sudo systemctl start agent-app agent-worker{% if needs_redis %} agent-beat{% endif %}
+
+# 10. Verify
+systemctl status agent-app
+curl http://localhost:8000/health
+```
+{% elif deploy_k3s %}
+## 2. K3s (Lightweight Kubernetes) Setup
+
+### Prerequisites
+- K3s installed on the Pi (or Pi cluster)
+- `kubectl` configured
+
+### Deployment
+- Produce Kubernetes manifests (`deploy/k8s/`):
+  - `namespace.yaml`
+  - `deployment.yaml` (app + worker{% if needs_redis %} + beat{% endif %})
+  - `service.yaml`
+  - `configmap.yaml` (non-secret env vars)
+  - `secret.yaml` (secret env vars)
+  - `ingress.yaml` (if external access needed)
+{% if db_is_local %}  - `statefulset.yaml` for the database with persistent volume{% endif %}
+
+```bash
+# Deploy
+kubectl apply -f deploy/k8s/
+kubectl get pods -n agent
+kubectl get svc -n agent
+```
+{% else %}
+## 2. Deployment Method: {{ deployment_method }}
+
+Produce deployment instructions for the selected deployment method.
+{% endif %}
+
+---
+
+## 3. systemd Service Files
+
+{% if auto_recovery %}
+Produce systemd unit files for each service with `Restart=always`:
+{% else %}
+Produce systemd unit files for each service:
+{% endif %}
+
+### `deploy/agent-app.service`
+
+```ini
+[Unit]
+Description={{ project_name | default("Hermes Agent") }} — FastAPI Application
+After=network.target {% if db_is_local and deploy_bare %}postgresql.service{% endif %}
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/opt/{{ project_name | default("hermes-agent") }}
+{% if deploy_bare %}
+EnvironmentFile=/opt/{{ project_name | default("hermes-agent") }}/.env
+ExecStart=/opt/{{ project_name | default("hermes-agent") }}/.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000 --workers 2
+{% else %}
+ExecStart=/usr/bin/docker compose up app
+ExecStop=/usr/bin/docker compose stop app
+{% endif %}
+{% if auto_recovery %}
+Restart=always
+RestartSec=5
+{% else %}
+Restart=on-failure
+RestartSec=10
+{% endif %}
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+# Resource limits
+MemoryMax=512M
+MemorySwapMax=256M
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=agent-app
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### `deploy/agent-worker.service`
+
+```ini
+[Unit]
+Description={{ project_name | default("Hermes Agent") }} — Celery Worker
+After=agent-app.service
+Requires=agent-app.service
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/opt/{{ project_name | default("hermes-agent") }}
+{% if deploy_bare %}
+EnvironmentFile=/opt/{{ project_name | default("hermes-agent") }}/.env
+ExecStart=/opt/{{ project_name | default("hermes-agent") }}/.venv/bin/celery -A workers.celery_app worker -l info --max-tasks-per-child=50
+{% else %}
+ExecStart=/usr/bin/docker compose up worker
+ExecStop=/usr/bin/docker compose stop worker
+{% endif %}
+{% if auto_recovery %}
+Restart=always
+RestartSec=5
+{% else %}
+Restart=on-failure
+{% endif %}
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target
+```
+
+{% if needs_redis %}
+### `deploy/agent-beat.service`
+
+```ini
+[Unit]
+Description={{ project_name | default("Hermes Agent") }} — Celery Beat Scheduler
+After=agent-worker.service
+Requires=agent-worker.service
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/opt/{{ project_name | default("hermes-agent") }}
+{% if deploy_bare %}
+EnvironmentFile=/opt/{{ project_name | default("hermes-agent") }}/.env
+ExecStart=/opt/{{ project_name | default("hermes-agent") }}/.venv/bin/celery -A workers.celery_app beat -l info
+{% else %}
+ExecStart=/usr/bin/docker compose up beat
+{% endif %}
+{% if auto_recovery %}
+Restart=always
+RestartSec=5
+{% endif %}
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
+```
+{% endif %}
+
+---
+
+## 4. ARM64 Build Instructions
+
+### Dockerfile (Multi-Stage)
+
+```dockerfile
+# ─── Stage 1: Builder ──────────────────────────────────────────────────
+FROM --platform=linux/arm64 python:3.12-slim-bookworm AS builder
+
+WORKDIR /build
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc libpq-dev && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and install
+COPY pyproject.toml .
+RUN pip install --no-cache-dir --prefix=/install -e ".[prod]"
+
+# ─── Stage 2: Runtime ───────────────────────────────────────────────────
+FROM --platform=linux/arm64 python:3.12-slim-bookworm AS runtime
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 curl && rm -rf /var/lib/apt/lists/*
+
+# Copy installed packages from builder
+COPY --from=builder /install /usr/local
+
+# Create non-root user
+RUN useradd -m -u 1000 agent
+WORKDIR /app
+
+# Copy application code
+COPY --chown=agent:agent . .
+
+USER agent
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+EXPOSE 8000
+
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+```
+
+### Building on the Pi (Native ARM64)
+
+```bash
+# Build directly on the Pi (slow but produces native ARM64 image)
+docker compose build
+
+# Or build on a dev machine with buildx (cross-compile)
+docker buildx build --platform linux/arm64 -t {{ project_name | default("hermes-agent") }}:latest --load .
+```
+
+### Building with CI/CD (see Section 5)
+
+---
+
+## 5. CI/CD Pipeline Configuration
+
+{% if ci_cd == "github_actions" %}
+### GitHub Actions
+
+Produce `.github/workflows/ci.yml`:
+
+{# Use raw block — GitHub Actions YAML uses ${{ }} syntax which Jinja2
+   would try to interpret. We inject project_name via filter outside raw. #}
+```yaml
+{% raw %}name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -e ".[dev]"
+      - name: Run tests
+        run: |
+          pytest --cov=app --cov-report=xml
+      - name: Lint
+        run: |
+          ruff check .
+          black --check .
+
+  build-arm64:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Build ARM64 image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          tags: {% endraw %}{{ project_name | default("hermes-agent") }}{% raw %}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Security scan
+        run: |
+          pip install pip-audit
+          pip-audit --strict
+```
+
+{% endraw %}
+{% if auto_update %}
+### Auto-Update
+
+{% raw %}```yaml
+  deploy:
+    needs: build-arm64
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Deploy to Pi via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.PI_HOST }}
+          username: ${{ secrets.PI_USER }}
+          key: ${{ secrets.PI_SSH_KEY }}
+          script: |
+{% endraw %}            cd /opt/{{ project_name | default("hermes-agent") }}
+{% raw %}            git pull origin main
+            docker compose build
+            docker compose up -d
+            docker compose exec app alembic upgrade head
+```
+{% endraw %}
+{% endif %}
+
+{% elif ci_cd == "gitlab_ci" %}
+### GitLab CI
+
+Produce `.gitlab-ci.yml`:
+
+```yaml
+stages:
+  - test
+  - build
+
+test:
+  stage: test
+  image: python:3.12
+  script:
+    - pip install -e ".[dev]"
+    - pytest --cov=app
+    - ruff check .
+    - black --check .
+
+build-arm64:
+  stage: build
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_BUILDKIT: 1
+  script:
+    - docker build --platform linux/arm64 -t $CI_REGISTRY_IMAGE:latest .
+    - docker push $CI_REGISTRY_IMAGE:latest
+  only:
+    - main
+```
+{% else %}
+### No CI/CD
+
+No CI/CD pipeline is configured. Build and deploy manually:
+
+```bash
+# On the Pi
+cd /opt/{{ project_name | default("hermes-agent") }}
+git pull origin main
+docker compose build
+docker compose up -d
+docker compose exec app alembic upgrade head
+```
+{% endif %}
+
+---
+
+## 6. Monitoring Setup
+
+{% set monitoring_list = monitoring or [] %}
+
+{% if "health_endpoint" in monitoring_list %}
+### Health Check Endpoint
+
+`GET /health` returns:
+```json
+{
+  "status": "ok",
+  "timestamp": "2026-06-19T06:00:00+03:00",
+  "database": "connected",
+  {% if needs_redis %}"redis": "connected",{% endif %}
+  "scheduler": {
+    "beat_alive": true,
+    "queue_depths": {"reminders": 0, "sms_send": 0},
+    "dlq_depth": 0
+  },
+  "uptime_seconds": 86400
+}
+```
+{% endif %}
+
+{% if "prometheus" in monitoring_list %}
+### Prometheus Metrics
+
+Expose `GET /metrics` with Prometheus-format metrics:
+- `http_requests_total{method,route,status}` — HTTP request counter
+- `http_request_duration_seconds{method,route}` — Request latency histogram
+- `sms_sent_total{provider,status}` — SMS send counter
+- `sms_cost_total{provider}` — Cumulative SMS cost
+- `celery_task_duration_seconds{task}` — Celery task latency
+- `celery_queue_depth{queue}` — Queue depth gauge
+- `db_connections_active` — Active DB connections
+{% if conn_offline_capable %}- `connectivity_status` — Online/offline gauge{% endif %}
+
+**Prometheus config:**
+```yaml
+scrape_configs:
+  - job_name: "agent"
+    static_configs:
+      - targets: ["<pi-ip>:8000"]
+    metrics_path: /metrics
+    scrape_interval: 30s
+```
+{% endif %}
+
+{% if "admin_dashboard" in monitoring_list %}
+### Admin Dashboard
+
+Produce a lightweight web dashboard at `/dashboard` showing:
+- Today's SMS sent / failed / cost
+- Queue depths
+- Recent inbound messages
+- Active campaigns
+- System health status
+{% endif %}
+
+{% if "log_files" in monitoring_list %}
+### Structured Logging
+
+Configure JSON structured logging to `/var/log/agent/app.log`:
+```python
+structlog.configure(
+    processors=[
+        structlog.stdlib.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer(),
+    ],
+)
+```
+Log rotation via `logrotate`:
+```
+/var/log/agent/*.log {
+    daily
+    rotate 30
+    compress
+    missingok
+    notifempty
+}
+```
+{% endif %}
+
+{% if "sms_alerts" in monitoring_list %}
+### SMS Alerts
+
+Critical system errors send an SMS to the admin phone number:
+- Database unreachable
+- Redis unreachable
+- Worker not processing
+- DLQ depth exceeds threshold
+- Disk space below 10%
+{% if conn_offline_capable %}
+- Note: SMS alerts may fail if the system is offline and using the same modem for alerts
+{% endif %}
+{% endif %}
+
+---
+
+## 7. Health Check Endpoints
+
+Produce the following health endpoints:
+
+### `GET /health` — Liveness
+Returns 200 if the app process is running. Used by Docker health check and load balancer.
+
+### `GET /health/ready` — Readiness
+Returns 200 only if:
+- Database connection is working
+{% if needs_redis %}- Redis connection is working{% endif %}
+- Celery worker is processing (last heartbeat < 2 minutes ago)
+Returns 503 if any check fails.
+
+### `GET /metrics` — Prometheus
+{% if "prometheus" in monitoring_list %}Returns Prometheus-format metrics.{% else %}Not enabled (enable Prometheus monitoring).{% endif %}
+
+---
+
+{% if pilot_runbook %}
+## 8. Pilot Deployment Checklist
+
+Produce a `docs/PILOT_CHECKLIST.md` with the following sections. Each item is a checkbox the technician verifies.
+
+### Pre-Deployment (Before Going Live)
+
+- [ ] Raspberry Pi imaged with OS 64-bit, SSH enabled
+- [ ] Pi connected to power and network
+- [ ] Docker and Docker Compose installed
+- [ ] Git repository cloned to `/opt/{{ project_name | default("hermes-agent") }}`
+- [ ] `.env` file configured with all required values (verify each variable)
+{% if needs_sms %}
+- [ ] SMS provider account created ({{ sms_provider_label | default(sms_provider_primary) }})
+- [ ] SMS provider API key tested (send a test SMS)
+- [ ] Sender ID configured (if applicable)
+{% endif %}
+{% if needs_mpesa %}
+- [ ] Daraja sandbox account created
+- [ ] M-Pesa credentials obtained (Consumer Key, Secret, Passkey)
+- [ ] C2B URLs registered with Safaricom
+- [ ] STK Push tested in sandbox
+{% endif %}
+- [ ] Database backup location configured
+{% if needs_redis %}
+- [ ] Redis password set
+{% endif %}
+{% if needs_audit_trail %}
+- [ ] Audit log partitioning configured
+{% endif %}
+- [ ] Firewall configured (only ports 80/443/22 open)
+- [ ] Admin token generated and stored securely
+
+### Deployment
+
+- [ ] `docker compose build` completes successfully
+- [ ] `docker compose up -d db` — database starts and is healthy
+- [ ] `alembic upgrade head` — migrations run without error
+- [ ] `python scripts/seed_data.py` — seed data inserted
+- [ ] `docker compose up -d` — all services start
+- [ ] `docker compose ps` — all services show "Up" status
+- [ ] `curl http://localhost:8000/health` returns `{"status": "ok"}`
+{% if needs_sms %}
+- [ ] Send a test SMS via the admin API
+- [ ] Verify SMS received on test phone
+{% endif %}
+{% if needs_mpesa %}
+- [ ] Trigger a test STK Push
+- [ ] Verify payment webhook received
+{% endif %}
+{% if needs_sms %}
+- [ ] Send an inbound SMS (keyword: `STOP`) → verify opt-out
+- [ ] Send `START` → verify opt-in
+{% endif %}
+{% if conn_offline_capable %}
+- [ ] Disconnect internet → verify system continues operating
+- [ ] Reconnect → verify backlog flushes
+{% endif %}
+
+### Post-Deployment Verification
+
+- [ ] Run for 24 hours without errors
+- [ ] Check `docker compose logs` for errors
+- [ ] Verify reminder engine ran at scheduled time
+- [ ] Verify audit log is recording events
+- [ ] Verify cost tracking is accurate
+- [ ] Test power failure recovery: `docker compose down` (force) → `docker compose up -d`
+- [ ] Verify stuck messages are reconciled after restart
+
+### Rollback Plan
+
+If the pilot fails:
+1. `docker compose down` — stop all services
+2. `git checkout <previous-tag>` — revert to known-good version
+3. `docker compose build` — rebuild
+4. `docker compose up -d` — restart
+5. `alembic downgrade -1` — revert migrations (if schema changed)
+6. Investigate logs in `/var/log/agent/` and `docker compose logs`
+
+### Go-Live Checklist
+
+- [ ] Pilot ran successfully for 7 days
+- [ ] All critical bugs resolved
+- [ ] SMS provider switched from sandbox to production (if applicable)
+{% if needs_mpesa %}
+- [ ] M-Pesa switched from sandbox to production
+- [ ] Daraja Go-Live completed
+{% endif %}
+- [ ] Backup strategy verified (test restore)
+- [ ] Monitoring alerts tested
+- [ ] Technician trained on admin dashboard and troubleshooting
+
+{% endif %}
+
+---
+
+## 9. Troubleshooting Guide
+
+Produce `docs/TROUBLESHOOTING.md` with the following common issues and solutions:
+
+### Service Won't Start
+- **Symptom:** `docker compose up` fails or service exits immediately
+- **Check:** `docker compose logs <service>` for error messages
+- **Common causes:**
+  - Database not ready → wait for DB health check, then restart
+  - Missing `.env` variables → verify all required vars are set
+  - Port conflict → check if another process is using port 8000
+
+### Database Connection Failed
+- **Symptom:** App logs show "connection refused" or "authentication failed"
+- **Check:** `docker compose exec db pg_isready -U agent`
+- **Solutions:**
+  - Verify `DATABASE_URL` in `.env`
+  - Verify database container is healthy: `docker compose ps db`
+  - Check PostgreSQL logs: `docker compose logs db`
+
+### SMS Not Sending
+- **Symptom:** Messages stuck in outbox with `status=pending`
+- **Check:**
+  - Is the worker running? `docker compose ps worker`
+  - Is the SMS provider reachable? `curl -I https://api.africastalking.com`
+  - Are API credentials correct? Check `.env`
+  - Is the daily cost cap reached? Check admin dashboard
+{% if conn_offline_capable %}
+  - Is the connectivity watcher reporting offline? Check `/health`
+{% endif %}
+
+### Worker Not Processing
+- **Symptom:** Queue depth is growing, no messages being sent
+- **Check:**
+  - `docker compose logs worker` — look for errors
+  - `docker compose exec worker celery -A workers.celery_app inspect active`
+  - Is Redis healthy? `docker compose exec redis redis-cli ping`
+  - Are workers stuck on long tasks? Check `inspect active`
+
+### High Memory Usage
+- **Symptom:** Pi becomes unresponsive, OOM kills
+- **Check:** `docker stats` — identify memory-hungry container
+- **Solutions:**
+  - Reduce Celery worker concurrency
+  - Lower PostgreSQL `shared_buffers`
+  - Check for memory leaks (increase `--max-tasks-per-child`)
+  - Add swap space (last resort — slow on SD card)
+
+{% if needs_mpesa %}
+### M-Pesa Webhooks Not Received
+- **Symptom:** Payments are made but no confirmation SMS is sent
+- **Check:**
+  - Are webhook URLs publicly accessible (HTTPS)?
+  - Are C2B URLs registered with Safaricom?
+  - Check `docker compose logs app` for webhook errors
+  - Test webhook URL: `curl -X POST https://your-domain.com/webhooks/payments/mpesa/c2b/confirmation`
+{% endif %}
+
+{% if needs_usb_modem %}
+### USB Modem Not Detected
+- **Symptom:** Modem adapter fails to connect
+- **Check:**
+  - `lsusb` — is the modem listed?
+  - `ls /dev/ttyUSB*` — are serial ports present?
+  - `dmesg | grep tty` — kernel messages about the modem
+  - Is the udev rule installed? `ls -la /dev/gsm-modem`
+  - Is the SIM PIN-locked? `AT+CPIN?`
+{% endif %}
+
+### Disk Full
+- **Symptom:** Services failing to write, database errors
+- **Check:** `df -h` — check available disk space
+- **Solutions:**
+  - Clear old Docker images: `docker image prune`
+  - Clear old logs: `docker compose logs --tail 100` (limit log size)
+  - Run logrotate: `sudo logrotate -f /etc/logrotate.d/agent`
+  - Check audit log size: `SELECT pg_size_pretty(pg_total_relation_size('audit_log'));`
+
+---
+
+## 10. Backup Strategy
+
+{% if backup_strategy == "local_cron" %}
+### Local Cron Backup
+
+```bash
+# /etc/cron.d/agent-backup
+0 2 * * * agent pg_dump -Fc agent_db > /backups/agent_db_$(date +\%Y\%m\%d).dump
+# Retain 7 days
+0 3 * * * agent find /backups -name "agent_db_*.dump" -mtime +7 -delete
+```
+{% elif backup_strategy == "s3_sync" %}
+### S3 Backup
+
+```bash
+# Dump and upload to S3
+0 2 * * * agent pg_dump -Fc agent_db | gzip | aws s3 cp - s3://agent-backups/$(date +\%Y\%m\%d).dump.gz
+```
+{% elif backup_strategy == "usb_backup" %}
+### USB Drive Backup
+
+```bash
+# Dump to USB drive
+0 2 * * * agent pg_dump -Fc agent_db > /mnt/usb/agent_db_$(date +\%Y\%m\%d).dump
+0 3 * * * agent find /mnt/usb -name "agent_db_*.dump" -mtime +14 -delete
+```
+{% elif backup_strategy == "replication" %}
+### Streaming Replication
+
+Configure a standby PostgreSQL server with streaming replication. See PostgreSQL documentation for `primary_conninfo` and `standby.signal` setup.
+{% else %}
+### No Automated Backups
+
+**Warning:** No backup strategy is configured. Document the risk and recommend at least local cron backups.
+{% endif %}
+
+---
+
+## Deliver
+
+Produce the following deployment deliverables:
+
+1. **`deploy/Dockerfile`** — Multi-stage ARM64 build (Section 4)
+
+2. **`deploy/docker-compose.yml`** — Production Docker Compose (or equivalent for {{ deployment_method }})
+
+3. **`deploy/agent-app.service`** — systemd unit for FastAPI app
+4. **`deploy/agent-worker.service`** — systemd unit for Celery worker
+{% if needs_redis %}5. **`deploy/agent-beat.service`** — systemd unit for Celery Beat{% endif %}
+
+6. **`deploy/postgresql.conf`** — Tuned PostgreSQL config for {{ hardware_platform }}
+
+{% if ci_cd == "github_actions" %}7. **`.github/workflows/ci.yml`** — GitHub Actions pipeline (test + ARM64 build){% elif ci_cd == "gitlab_ci" %}7. **`.gitlab-ci.yml`** — GitLab CI pipeline{% endif %}
+
+8. **`api/routers/health.py`** — Health endpoints (`/health`, `/health/ready`)
+{% if "prometheus" in (monitoring or []) %}9. **`api/routers/metrics.py`** — Prometheus `/metrics` endpoint{% endif %}
+
+{% if pilot_runbook %}10. **`docs/PILOT_CHECKLIST.md`** — Full pilot deployment checklist (Section 8){% endif %}
+
+11. **`docs/TROUBLESHOOTING.md`** — Troubleshooting guide (Section 9)
+
+12. **`docs/DEPLOYMENT.md`** — Complete deployment runbook combining all sections above
+
+{% if backup_strategy != "none" %}13. **`deploy/backup.sh`** — Backup script (cron-executable){% endif %}
+
+14. **`deploy/install.sh`** — One-command installer script that:
+    - Checks prerequisites (Docker, Python, disk space)
+    - Clones the repo (or updates if exists)
+    - Configures `.env` (prompts for secrets)
+    - Builds and starts services
+    - Runs migrations and seeds
+    - Verifies health
+
+15. **`deploy/update.sh`** — Update script that:
+    - Pulls latest code from Git
+    - Rebuilds the Docker image
+    - Runs migrations
+    - Restarts services with zero downtime (rolling)

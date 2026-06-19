@@ -1,0 +1,595 @@
+{# 07_callback_hardship.prompt.j2
+   Callback + Hardship/Extension Queue Prompt
+   
+   Generates a prompt asking for the callback workflow and hardship/credit
+   terms extension workflow. Both are included with Jinja2 conditionals —
+   the callback section renders if needs_callback, the hardship section
+   renders if needs_hardship.
+   
+   Variables used:
+     - needs_callback, needs_hardship, organization_name, languages
+#}
+You are a senior software engineer designing the **Callback and Hardship/Extension Queue** for {{ organization_name | default("the organization") }}. This module manages customer-initiated requests — when a customer texts `CALL` to request a staff callback{% if needs_hardship %}, or texts `EXTENSION` to request payment terms{% endif %}. These are human-in-the-loop workflows: the system queues the request, assigns it to staff, tracks SLA compliance, and escalates if deadlines are breached.
+
+This runs on a Raspberry Pi. The queue must persist through restarts, SLA timers must survive crashes, and staff must be able to manage requests via both the API dashboard and SMS commands.
+
+---
+
+{% if needs_callback %}
+## PART A: CALLBACK WORKFLOW
+
+### 1. Callback Overview
+
+When a customer texts `CALL`, the system:
+
+1. **Creates** a callback request in the queue
+2. **Sets** an SLA deadline (default: 24 hours from creation)
+3. **Sends** an acknowledgment SMS to the customer
+4. **Notifies** staff (via dashboard, SMS, or push notification)
+5. **Tracks** the SLA countdown
+6. **Escalates** if the SLA is breached (unassigned or uncompleted past deadline)
+7. **Records** the outcome when staff marks the callback as completed
+
+### 2. Callback Data Model
+
+```sql
+CREATE TABLE callback_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT REFERENCES customers(id),
+    phone_number    TEXT NOT NULL,  -- Customer's phone (may not have a customer record)
+    customer_name   TEXT,  -- From customer record or from SMS
+    reason          TEXT,  -- Optional: customer's stated reason for callback
+    status          TEXT NOT NULL DEFAULT 'pending',
+                    -- pending, assigned, in_progress, completed, expired, cancelled
+    priority        TEXT DEFAULT 'normal',
+                    -- low, normal, high, urgent
+    assigned_to     TEXT,  -- Staff member name/ID
+    assigned_at     TIMESTAMPTZ,
+    sla_deadline    TIMESTAMPTZ NOT NULL,  -- Created + SLA hours
+    completed_at    TIMESTAMPTZ,
+    completed_by    TEXT,
+    completion_note TEXT,  -- Staff's notes on the call
+    call_duration_seconds INTEGER,  -- If tracked
+    escalated       BOOLEAN DEFAULT FALSE,
+    escalated_at    TIMESTAMPTZ,
+    escalated_to    TEXT,
+    inbound_message_id BIGINT REFERENCES inbound_messages(id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index for pending callback queries
+CREATE INDEX idx_callback_pending ON callback_requests (sla_deadline) 
+    WHERE status IN ('pending', 'assigned', 'in_progress');
+
+-- Index for SLA monitoring
+CREATE INDEX idx_callback_sla ON callback_requests (sla_deadline) 
+    WHERE status NOT IN ('completed', 'expired', 'cancelled');
+```
+
+### 3. Callback Conversation Flow
+
+```
+Customer texts "CALL"
+       │
+       ▼
+┌──────────────────┐
+│ Parse CALL keyword│
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Resolve customer │ ──── Phone not found? Create stub customer
+│ by phone number   │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Create callback  │ ──── Set status=pending
+│ request record    │      Set SLA deadline = now + 24h
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Send acknowledgment│ ──── "We received your callback request.
+│ SMS to customer   │      Our staff will call you within 24 hours."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Notify staff     │ ──── Dashboard notification
+│                  │      SMS to admin phone (optional)
+└──────────────────┘
+
+STAFF WORKFLOW:
+┌──────────────────┐
+│ Staff sees       │
+│ pending callback │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Assign to self   │ ──── Status → assigned, set assigned_to
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Call the customer│ ──── Status → in_progress
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Record outcome  │ ──── Status → completed
+│                  │      Set completion_note, completed_at
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Send follow-up  │ ──── Optional: "Thank you for your time."
+│ SMS to customer  │      "Is there anything else we can help with?"
+└──────────────────┘
+```
+
+### 4. Callback SLA and Escalation
+
+**SLA Timers:**
+- **Normal priority:** 24 hours from creation to completion
+- **High priority:** 4 hours (e.g., payment disputes, urgent issues)
+- **Urgent priority:** 1 hour (e.g., system errors affecting the customer)
+
+**Escalation Rules:**
+1. **Unassigned at 50% SLA:** If no staff has claimed the callback after 12 hours (50% of 24h SLA):
+   - Escalate to senior staff
+   - Send SMS to admin phone: "Callback #{{ '{{ callback_id }}' }} unassigned for 12 hours. SLA breach in 12 hours."
+
+2. **Assigned but not completed at 75% SLA:** If callback is assigned but not completed after 18 hours:
+   - Send reminder to assigned staff
+   - Log escalation event
+
+3. **SLA Breach (100%):** If SLA deadline passes without completion:
+   - Status remains `pending`/`assigned` but `escalated = TRUE`
+   - Send urgent SMS to admin: "SLA BREACH: Callback #{{ '{{ callback_id }}' }} from {{ '{{ customer_name }}' }} is now overdue."
+   - Auto-escalate priority to `urgent`
+
+4. **24-hour auto-expire:** If a callback is still pending after 48 hours (2x SLA):
+   - Mark as `expired`
+   - Send apology SMS to customer: "We apologize for the delay. Please call us at {{ '{{ support_phone }}' }} or text CALL again."
+
+**SLA Monitoring Task:**
+```python
+@celery_app.task(name="workers.callback.check_sla")
+def check_callback_sla():
+    """Check callback SLA compliance — runs every 15 minutes."""
+    
+    now = datetime.now(timezone.utc)
+    
+    # 1. Find callbacks at 50% SLA (unassigned)
+    half_sla = db.query(CallbackRequest).filter(
+        CallbackRequest.status == 'pending',
+        CallbackRequest.sla_deadline < now + timedelta(hours=12)  # Less than 12h left
+    ).all()
+    for cb in half_sla:
+        if not cb.assigned_to:
+            escalate_unassigned(cb)
+    
+    # 2. Find callbacks at 75% SLA (assigned, not completed)
+    quarter_sla = db.query(CallbackRequest).filter(
+        CallbackRequest.status == 'assigned',
+        CallbackRequest.sla_deadline < now + timedelta(hours=6)  # Less than 6h left
+    ).all()
+    for cb in quarter_sla:
+        remind_assigned_staff(cb)
+    
+    # 3. Find breached callbacks
+    breached = db.query(CallbackRequest).filter(
+        CallbackRequest.sla_deadline < now,
+        CallbackRequest.status.in_(['pending', 'assigned', 'in_progress'])
+    ).all()
+    for cb in breached:
+        escalate_breach(cb)
+    
+    # 4. Auto-expire old callbacks
+    expired = db.query(CallbackRequest).filter(
+        CallbackRequest.sla_deadline < now - timedelta(hours=24),
+        CallbackRequest.status.in_(['pending', 'assigned', 'in_progress'])
+    ).all()
+    for cb in expired:
+        expire_callback(cb)
+```
+
+### 5. Callback API Endpoints
+
+```
+GET    /api/callbacks              — List callbacks (filterable by status, priority, date)
+GET    /api/callbacks/{id}         — Get callback details
+POST   /api/callbacks/{id}/assign  — Assign callback to staff (staff_name in body)
+POST   /api/callbacks/{id}/start   — Mark as in_progress
+POST   /api/callbacks/{id}/complete — Mark as completed (completion_note, duration)
+POST   /api/callbacks/{id}/cancel — Cancel callback (reason)
+GET    /api/callbacks/stats        — SLA compliance stats, average response time
+```
+
+{% endif %}
+
+{% if needs_hardship %}
+---
+
+## PART B: HARDSHIP / EXTENSION WORKFLOW
+
+### 1. Hardship Overview
+
+When a customer texts `EXTENSION`, the system:
+
+1. **Initiates** a multi-turn SMS conversation to gather details
+2. **Creates** a hardship request in the queue
+3. **Sets** an SLA deadline for staff review (default: 48 hours)
+4. **Sends** an acknowledgment SMS to the customer
+5. **Notifies** staff for review
+6. **Tracks** the SLA countdown
+7. **Records** the staff decision (approved/denied with terms)
+8. **Updates** the invoice/credit account if approved
+9. **Notifies** the customer of the decision via SMS
+
+### 2. Hardship Data Model
+
+```sql
+CREATE TABLE hardship_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT NOT NULL REFERENCES customers(id),
+    entity_type     TEXT NOT NULL,  -- invoice, credit_account
+    entity_id       BIGINT NOT NULL,
+    reason          TEXT,  -- Customer's stated reason for extension
+    requested_extension_days INTEGER,  -- How many days the customer is asking for
+    status          TEXT NOT NULL DEFAULT 'pending',
+                    -- pending, under_review, approved, denied, expired, cancelled
+    priority        TEXT DEFAULT 'normal',
+                    -- low, normal, high
+    assigned_to     TEXT,  -- Staff reviewer
+    assigned_at     TIMESTAMPTZ,
+    sla_deadline    TIMESTAMPTZ NOT NULL,  -- Created + review SLA hours
+    reviewed_at     TIMESTAMPTZ,
+    reviewed_by     TEXT,
+    decision        TEXT,  -- approved, denied
+    decision_reason TEXT,  -- Staff's reason for the decision
+    approved_extension_days INTEGER,  -- Actual days granted (may differ from requested)
+    new_due_date    DATE,  -- Updated due date if approved
+    escalated       BOOLEAN DEFAULT FALSE,
+    escalated_at    TIMESTAMPTZ,
+    inbound_message_id BIGINT REFERENCES inbound_messages(id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Index for pending hardship queries
+CREATE INDEX idx_hardship_pending ON hardship_requests (sla_deadline) 
+    WHERE status IN ('pending', 'under_review');
+
+-- Index for SLA monitoring
+CREATE INDEX idx_hardship_sla ON hardship_requests (sla_deadline) 
+    WHERE status NOT IN ('approved', 'denied', 'expired', 'cancelled');
+```
+
+### 3. Hardship Conversation Flow
+
+```
+Customer texts "EXTENSION"
+       │
+       ▼
+┌──────────────────┐
+│ Parse EXTENSION  │
+│ keyword           │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Resolve customer │ ──── Phone not found? 
+│ by phone number   │      Send: "Your number is not registered."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Check outstanding│ ──── No outstanding invoices?
+│ invoices/balances│      Send: "You have no outstanding balance."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ List outstanding  │ ──── "You have the following outstanding:
+│ invoices          │      1. INV-001: {{ '{{ currency | default("KES") }}' }} 5,000 due 15 May
+│                   │      2. INV-002: {{ '{{ currency | default("KES") }}' }} 3,000 due 20 May
+│                   │      Reply with the invoice number to extend."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Customer selects │ ──── Customer texts "1" or "INV-001"
+│ invoice           │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Ask for reason    │ ──── "Please reply with a brief reason for your
+│                   │      extension request."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Customer texts   │ ──── Store reason in hardship_requests.reason
+│ reason            │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Ask for requested│ ──── "How many additional days would you like?
+│ days              │      Reply with a number (e.g., 14, 30)."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Customer texts   │ ──── Validate: 1-90 days
+│ days              │      Store in requested_extension_days
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Create hardship  │ ──── Status = pending
+│ request record    │      SLA = now + 48 hours
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Send acknowledgment│ ──── "We received your extension request for
+│ SMS to customer   │      {{ '{{ amount }}' }} ({{ '{{ days }}' }} days). 
+│                   │      Our team will review and respond within 48 hours."
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Notify staff     │ ──── Dashboard notification
+│                   │      SMS to admin (optional)
+└──────────────────┘
+
+STAFF REVIEW WORKFLOW:
+┌──────────────────┐
+│ Staff sees       │
+│ pending request  │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Review request   │ ──── View customer history, payment record
+│ details           │
+└──────────┬───────┘
+           │
+           ▼
+┌──────────────────┐
+│ Assign to self   │ ──── Status → under_review
+└──────────┬───────┘
+           │
+    ┌──────┴───────┐
+    │              │
+    ▼              ▼
+┌─────────┐  ┌─────────┐
+│ APPROVE │  │  DENY   │
+└────┬────┘  └────┬────┘
+     │              │
+     ▼              ▼
+┌──────────┐  ┌──────────┐
+│ Set new  │  │ Send     │
+│ due date │  │ denial   │
+│ Update   │  │ SMS to   │
+│ invoice  │  │ customer │
+│ Suppress│  └──────────┘
+│ reminders│
+│ for old │
+│ due date│
+└────┬────┘
+     │
+     ▼
+┌──────────┐
+│ Send    │
+│ approval│
+│ SMS to  │
+│ customer│
+└──────────┘
+```
+
+### 4. Hardship SLA and Escalation
+
+**SLA Timers:**
+- **Review SLA:** 48 hours from creation to staff decision
+- **Auto-escalate at 24 hours:** If no staff has claimed the request
+- **Auto-escalate at 36 hours:** If claimed but no decision made
+- **Auto-approve at 48 hours:** (Optional, configurable) If no decision and configured to auto-approve, grant the requested extension automatically
+
+**Escalation Rules:**
+1. **Unassigned at 50% SLA (24h):** Notify senior staff
+2. **Under review at 75% SLA (36h):** Remind reviewer
+3. **SLA Breach (48h):**
+   - Escalate to admin
+   - Optional: Auto-approve (configurable per tenant)
+   - Send apology SMS: "We apologize for the delay in reviewing your request. Our team will respond within 24 hours."
+
+### 5. Hardship API Endpoints
+
+```
+GET    /api/hardship              — List requests (filterable)
+GET    /api/hardship/{id}         — Get request details
+POST   /api/hardship/{id}/assign  — Assign to reviewer
+POST   /api/hardship/{id}/approve — Approve (approved_days, new_due_date, reason)
+POST   /api/hardship/{id}/deny    — Deny (reason)
+POST   /api/hardship/{id}/cancel  — Cancel request
+GET    /api/hardship/stats        — SLA compliance, approval rate stats
+```
+
+{% endif %}
+
+---
+
+## Common: Notification and Language Support
+
+### Multi-Language Messages
+All customer-facing messages must be rendered in the customer's preferred language.
+
+- **Supported languages:** {{ languages | join(", ") }}
+- **Language labels:** {{ languages_labels | join(", ") }}
+- Each template must have variants for all supported languages
+- Fall back to {{ languages[0] if languages else "en" }} if preferred language is unavailable
+
+### Staff Notifications
+Design the staff notification system:
+- **Dashboard:** Real-time notification badge showing pending request count
+- **SMS to admin:** Optional SMS alert when a new request arrives (or SLA is breached)
+- **Email:** Optional email digest of pending/breached requests
+- **WebSocket:** Real-time push to connected admin dashboard (if implemented)
+
+---
+
+## Common: SLA Monitoring
+
+{% if needs_callback and needs_hardship %}
+Both callback and hardship requests share an SLA monitoring system:
+{% endif %}
+
+**Celery Beat Schedule:**
+```python
+beat_schedule = {
+{% if needs_callback %}
+    'callback-sla-check': {
+        'task': 'workers.queue.check_callback_sla',
+        'schedule': crontab(minute='*/15'),  # Every 15 minutes
+    },
+{% endif %}
+{% if needs_hardship %}
+    'hardship-sla-check': {
+        'task': 'workers.queue.check_hardship_sla',
+        'schedule': crontab(minute='*/15'),  # Every 15 minutes
+    },
+{% endif %}
+    'daily-queue-digest': {
+        'task': 'workers.queue.daily_digest',
+        'schedule': crontab(hour=8, minute=0),  # 08:00 daily
+    },
+}
+```
+
+---
+
+## Common: Audit Trail
+
+Every action in the queue system must be logged to the audit trail:
+
+{% if needs_audit_trail %}
+- Callback created (customer → system)
+- Callback assigned (system → staff)
+- Callback completed (staff → system, with note)
+- Callback escalated (system → admin)
+- Callback expired (system)
+{% if needs_hardship %}
+- Hardship request created (customer → system)
+- Hardship request assigned (system → staff)
+- Hardship request approved/denied (staff → system, with reason)
+- Hardship request escalated (system → admin)
+- Invoice due date updated (system → invoice, with old/new date)
+{% endif %}
+{% endif %}
+
+---
+
+## Deliver
+
+Produce the following queue system deliverables:
+
+{% if needs_callback %}
+**Callback Deliverables:**
+
+1. **Callback Models** (`domain/callback_models.py`):
+   - SQLAlchemy model for `callback_requests` table
+   - `CallbackStatus` and `CallbackPriority` enums
+   - Relationship to customer and inbound message
+
+2. **Callback Service** (`domain/callback_service.py`):
+   - `create_callback_request()` — from inbound SMS
+   - `assign_callback()` — staff assignment
+   - `complete_callback()` — mark completed with notes
+   - `escalate_callback()` — SLA breach escalation
+   - `expire_callback()` — auto-expire old callbacks
+
+3. **Callback API** (`api/callbacks.py`):
+   - All REST endpoints defined above
+   - Staff authentication and authorization
+   - Filtering, pagination, sorting
+   - Stats endpoint with SLA compliance metrics
+{% endif %}
+
+{% if needs_hardship %}
+**Hardship Deliverables:**
+
+4. **Hardship Models** (`domain/hardship_models.py`):
+   - SQLAlchemy model for `hardship_requests` table
+   - `HardshipStatus` and `HardshipPriority` enums
+
+5. **Hardship Service** (`domain/hardship_service.py`):
+   - `create_hardship_request()` — from multi-turn SMS conversation
+   - `assign_hardship_request()` — staff assignment
+   - `approve_hardship()` — approve with new terms (updates invoice due date, suppresses reminders)
+   - `deny_hardship()` — deny with reason
+   - `escalate_hardship()` — SLA breach escalation
+
+6. **Hardship API** (`api/hardship.py`):
+   - All REST endpoints defined above
+   - Staff authentication and authorization
+   - Invoice/balance context for reviewer
+{% endif %}
+
+**Shared Deliverables:**
+
+7. **Queue Worker** (`workers/queue.py`):
+   {% if needs_callback %}- `check_callback_sla()` — SLA monitoring task{% endif %}
+   {% if needs_hardship %}- `check_hardship_sla()` — SLA monitoring task{% endif %}
+   - `daily_digest()` — Daily summary of pending/breached requests
+   - Escalation notification logic
+
+8. **Conversation State** (`domain/conversation_flows.py`):
+   {% if needs_callback %}- Callback conversation flow (simplified — single message → confirmation){% endif %}
+   {% if needs_hardship %}- Hardship conversation flow (multi-turn: select invoice → reason → days → confirm){% endif %}
+   - State persistence in Redis
+   - Timeout handling
+
+9. **Notification Service** (`domain/notifications.py`):
+   - Staff notification (dashboard, SMS, email)
+   - Admin escalation alerts
+   - Customer acknowledgment messages
+   - Multi-language message rendering
+
+10. **Templates** (in `domain/templates.json`):
+    {% if needs_callback %}- `callback_acknowledgment` — "We received your callback request..."
+    - `callback_completed` — "Thank you for your time..."{% endif %}
+    {% if needs_hardship %}- `hardship_acknowledgment` — "We received your extension request..."
+    - `hardship_approved` — "Your extension has been approved. New due date: {{ '{{ due_date }}' }}..."
+    - `hardship_denied` — "Your extension request was not approved. Please contact us..."
+    - `hardship_apology` — "We apologize for the delay..."{% endif %}
+
+11. **Unit Tests** (`tests/test_queue.py`):
+    {% if needs_callback %}- Test callback creation from SMS
+    - Test callback assignment
+    - Test callback completion
+    - Test callback SLA escalation
+    - Test callback auto-expire{% endif %}
+    {% if needs_hardship %}- Test hardship request creation
+    - Test multi-turn conversation flow
+    - Test hardship approval (invoice update, reminder suppression)
+    - Test hardship denial
+    - Test hardship SLA escalation{% endif %}
+    - Test notification dispatch
+    - Test multi-language rendering
+
+12. **Admin Dashboard Views** (if web dashboard is in scope):
+    {% if needs_callback %}- Callback queue view with SLA countdown timers{% endif %}
+    {% if needs_hardship %}- Hardship request review view with customer context{% endif %}
+    - Staff assignment interface
+    - SLA compliance dashboard
+
+Produce production-ready code with full type annotations, error handling, and logging. Every queue action must be auditable — who created it, who assigned it, who completed it, and when. SLA breaches must never go unnoticed.

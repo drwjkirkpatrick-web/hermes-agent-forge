@@ -1,0 +1,458 @@
+{# 11_mpesa_integration.prompt.j2
+   M-Pesa Integration Prompt
+
+   Only renders if needs_mpesa is true. Generates a detailed prompt for the
+   Safaricom Daraja API integration: STK Push, C2B, OAuth, webhook handlers,
+   payment matching, and confirmation SMS. Includes sandbox vs production
+   setup guidance.
+
+   Variables used:
+     - payment_providers (mpesa_stk, mpesa_c2b), payment_reconciliation_mode,
+       payment_matching_strategy, currency, organization_name, domain_type
+     - sms_provider_primary, sms_provider_label, timezone
+     - Derived: needs_mpesa, needs_sms, conn_offline_capable
+#}
+{# This template is only generated when needs_mpesa is True #}
+You are a senior payments engineer designing the **M-Pesa (Safaricom Daraja API) Integration** for {{ organization_name | default("the organization") }}, a {{ domain_type_label | default(domain_type) }} agent. This integration enables customers to pay via M-Pesa — either through STK Push (customer receives a prompt to enter their M-Pesa PIN) or C2B (customer sends money to a Paybill/Till number). The system must handle OAuth token management, webhook callbacks, payment matching, and confirmation SMS — all on a Raspberry Pi running FastAPI + Celery.
+
+**Currency:** {{ currency | default("KES") }} (Kenyan Shilling). All amounts are integers in KES (no decimals).
+**Timezone:** {{ timezone | default("Africa/Nairobi") }}
+
+---
+
+## 1. M-Pesa Integration Scope
+
+The following M-Pesa flows are enabled:
+
+{% set providers = payment_providers or [] %}
+{% if "mpesa_stk" in providers %}
+### STK Push (`mpesa_stk`)
+- **Type:** Customer-initiated via STK prompt
+- **Flow:** System triggers STK push → Customer enters M-Pesa PIN on their phone → Safaricom processes the payment → Callback webhook received by our system
+- **Use case:** Proactive payment requests — system asks the customer to pay a specific invoice amount
+- **API endpoint:** `POST /mpesa/stkpush/v1/processrequest`
+- **Callback:** STK Push callback URL receives success/failure notification
+{% endif %}
+
+{% if "mpesa_c2b" in providers %}
+### C2B (Customer-to-Business) (`mpesa_c2b`)
+- **Type:** Customer-initiated via M-Pesa menu (Paybill or Buy Goods)
+- **Flow:** Customer sends money to the Paybill/Till number → Safaricom sends a confirmation webhook → (Optional) validation webhook before payment completes
+- **Use case:** Customer pays on their own initiative (not prompted by the system)
+- **API endpoints:** C2B confirmation URL, C2B validation URL
+- **Account reference:** Used to match the payment to a customer or invoice
+{% endif %}
+
+### Reconciliation Mode
+- **Selected:** {{ payment_reconciliation_mode | default("webhook") }}
+{% if payment_reconciliation_mode == "webhook" %}
+- Real-time webhook only. Safaricom pushes callbacks to our endpoint.
+{% elif payment_reconciliation_mode == "polling" %}
+- Polling only. The system periodically checks the Daraja API for transaction status (note: Daraja does not have a general transaction query endpoint — polling is done via STK Push query API for specific CheckoutRequestIDs).
+{% elif payment_reconciliation_mode == "hybrid" %}
+- Webhook primary + polling fallback. The STK Push Query API is used to check the status of transactions that don't receive a callback within 60 seconds.
+{% endif %}
+
+### Payment Matching Strategy
+- **Selected:** {{ payment_matching_strategy | default("phone_number") }}
+
+---
+
+## 2. Safaricom Daraja API Authentication
+
+### OAuth 2.0 Token Management
+
+The Daraja API uses OAuth 2.0 client credentials flow. Tokens expire after 1 hour.
+
+Design a token manager that:
+- Fetches a token using `Consumer Key` + `Consumer Secret` (base64-encoded, basic auth)
+- Caches the token in Redis (or in-memory if no Redis) with a TTL of 55 minutes (5 min before expiry)
+- Refreshes the token automatically when expired
+- Is thread-safe (multiple workers may need a token simultaneously)
+- Logs token refresh events (without exposing the token value)
+
+```python
+import base64
+from datetime import datetime, timedelta
+
+class DarajaOAuth:
+    """Manages Safaricom Daraja API OAuth tokens."""
+
+    def __init__(self, consumer_key: str, consumer_secret: str, base_url: str, cache):
+        self.consumer_key = consumer_key
+        self.consumer_secret = consumer_secret
+        self.base_url = base_url  # sandbox or production
+        self.cache = cache  # Redis client or dict
+
+    async def get_token(self) -> str:
+        """Get a valid OAuth token, refreshing if necessary."""
+        token = await self.cache.get("daraja:oauth_token")
+        if token:
+            return token
+
+        credentials = base64.b64encode(
+            f"{self.consumer_key}:{self.consumer_secret}".encode()
+        ).decode()
+
+        response = await self.client.get(
+            f"{self.base_url}/oauth/v1/generate?grant_type=client_credentials",
+            headers={"Authorization": f"Basic {credentials}"},
+        )
+        response.raise_for_status()
+        token = response.json()["access_token"]
+        expires_in = response.json().get("expires_in", 3599)
+
+        # Cache with 5-min safety margin
+        await self.cache.set("daraja:oauth_token", token, ex=expires_in - 300)
+        return token
+```
+
+### Credentials
+
+| Credential | Env Var | Purpose |
+|------------|---------|---------|
+| Consumer Key | `MPESA_CONSUMER_KEY` | OAuth client ID |
+| Consumer Secret | `MPESA_CONSUMER_SECRET` | OAuth client secret |
+| Passkey | `MPESA_PASSKEY` | STK Push password generation |
+| Shortcode | `MPESA_SHORTCODE` | Business Paybill/Till number |
+| Environment | `MPESA_ENVIRONMENT` | `sandbox` or `production` |
+
+---
+
+## 3. MpesaAdapter Implementation
+
+Design an `MpesaAdapter` class implementing the SMS-first-agent adapter pattern. It must support both STK Push and C2B{% if conn_offline_capable %} and handle connectivity failures gracefully (queue STK Push requests during offline periods){% endif %}.
+
+### STK Push Implementation
+
+```python
+import base64
+from datetime import datetime
+from decimal import Decimal
+
+class MpesaAdapter:
+    """Adapter for Safaricom M-Pesa Daraja API."""
+
+    def __init__(self, oauth: DarajaOAuth, shortcode: str, passkey: str,
+                 callback_url: str, base_url: str):
+        self.oauth = oauth
+        self.shortcode = shortcode
+        self.passkey = passkey
+        self.callback_url = callback_url
+        self.base_url = base_url
+
+    async def trigger_stk_push(
+        self,
+        phone_number: str,
+        amount: Decimal,
+        account_reference: str,
+        transaction_desc: str,
+    ) -> str:
+        """Trigger an STK Push prompt. Returns CheckoutRequestID."""
+        token = await self.oauth.get_token()
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        password = base64.b64encode(
+            f"{self.shortcode}{self.passkey}{timestamp}".encode()
+        ).decode()
+
+        response = await self.client.post(
+            f"{self.base_url}/mpesa/stkpush/v1/processrequest",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "BusinessShortCode": self.shortcode,
+                "Password": password,
+                "Timestamp": timestamp,
+                "TransactionType": "CustomerPayBillOnline",
+                "Amount": int(amount),  # KES is integer
+                "PartyA": phone_number,
+                "PartyB": self.shortcode,
+                "PhoneNumber": phone_number,
+                "CallBackURL": self.callback_url,
+                "AccountReference": account_reference,
+                "TransactionDesc": transaction_desc[:13],  # Max 13 chars
+            },
+        )
+        data = response.json()
+        if data.get("ResponseCode") != "0":
+            raise MpesaError(data.get("errorMessage", "STK Push failed"))
+        return data["CheckoutRequestID"]
+
+    async def query_stk_status(self, checkout_request_id: str) -> dict:
+        """Query the status of an STK Push transaction (for polling fallback)."""
+        token = await self.oauth.get_token()
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        password = base64.b64encode(
+            f"{self.shortcode}{self.passkey}{timestamp}".encode()
+        ).decode()
+
+        response = await self.client.post(
+            f"{self.base_url}/mpesa/stkpushquery/v1/query",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "BusinessShortCode": self.shortcode,
+                "Password": password,
+                "Timestamp": timestamp,
+                "CheckoutRequestID": checkout_request_id,
+            },
+        )
+        return response.json()
+```
+
+### C2B URL Registration
+
+```python
+    async def register_c2b_urls(self, confirmation_url: str, validation_url: str):
+        """Register C2B confirmation and validation URLs with Safaricom."""
+        token = await self.oauth.get_token()
+        response = await self.client.post(
+            f"{self.base_url}/mpesa/c2b/v1/registerurl",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "ShortCode": self.shortcode,
+                "ResponseType": "Completed",  # or "Cancelled"
+                "ConfirmationURL": confirmation_url,
+                "ValidationURL": validation_url,
+            },
+        )
+        return response.json()
+```
+
+---
+
+## 4. Webhook Handlers
+
+### STK Push Callback Handler
+
+```python
+@router.post("/webhooks/payments/mpesa/stk")
+async def handle_mpesa_stk_callback(
+    request: Request,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """Handle M-Pesa STK Push callback."""
+    stk = payload.get("Body", {}).get("stkCallback", {})
+    checkout_request_id = stk.get("CheckoutRequestID")
+    result_code = stk.get("ResultCode")
+
+    if result_code == 0:
+        # Success — extract metadata
+        items = stk.get("CallbackMetadata", {}).get("Item", [])
+        amount = next(i["Value"] for i in items if i["Name"] == "Amount")
+        receipt = next(i["Value"] for i in items if i["Name"] == "MpesaReceiptNumber")
+        phone = next(i["Value"] for i in items if i["Name"] == "PhoneNumber")
+
+        notification = PaymentNotification(
+            provider="mpesa_stk",
+            transaction_id=receipt,
+            amount=Decimal(str(amount)),
+            sender_phone=str(phone),
+            account_reference=checkout_request_id,
+            raw_json=payload,
+        )
+        process_payment_task.delay(notification.dict())
+    else:
+        # Failed or cancelled
+        desc = stk.get("ResultDesc")
+        logger.info(f"STK Push failed: {checkout_request_id} — {desc}")
+        mark_stk_failed(checkout_request_id, desc)
+
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
+```
+
+### C2B Confirmation Handler
+
+```python
+@router.post("/webhooks/payments/mpesa/c2b/confirmation")
+async def handle_mpesa_c2b_confirmation(
+    request: Request,
+    payload: dict,
+):
+    """Handle M-Pesa C2B confirmation webhook."""
+    notification = PaymentNotification(
+        provider="mpesa_c2b",
+        transaction_id=payload.get("TransactionID"),
+        amount=Decimal(str(payload.get("TransAmount", 0))),
+        sender_phone=payload.get("MSISDN"),
+        account_reference=payload.get("BillRefNumber", ""),
+        sender_name=f"{payload.get('FirstName', '')} {payload.get('MiddleName', '')}".strip(),
+        raw_json=payload,
+    )
+    process_payment_task.delay(notification.dict())
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
+```
+
+### C2B Validation Handler (Optional)
+
+```python
+@router.post("/webhooks/payments/mpesa/c2b/validation")
+async def handle_mpesa_c2b_validation(payload: dict, db: Session = Depends(get_db)):
+    """Validate a C2B payment before it completes. Accept or reject."""
+    # Example: reject payments from blacklisted numbers
+    sender = payload.get("MSISDN")
+    if is_blacklisted(sender):
+        return {"ResultCode": 1, "ResultDesc": "Rejected"}
+
+    # Accept by default
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
+```
+
+### Webhook Security
+- **Validation:** Verify the payload structure (required fields present)
+- **Idempotency:** Deduplicate by `transaction_id` (UNIQUE constraint on `payments.provider_reference`)
+- **Response time:** Return 200 OK within 3 seconds (Safaricom timeout). Heavy processing is offloaded to Celery.
+- **Replay protection:** Store `transaction_id`; reject duplicates
+
+---
+
+## 5. Payment Matching to Customer Accounts
+
+Design the matching logic based on the selected strategy: **{{ payment_matching_strategy | default("phone_number") }}**.
+
+{% if payment_matching_strategy == "phone_number" %}
+### Phone Number Matching
+1. Normalize sender phone to E.164 (strip `+`, leading `00`, leading `0` → `254...`)
+2. Exact match against `customer.phone_number`
+3. Fallback: last 9 digits match
+4. If no match → store as `unmatched`, notify admin
+{% elif payment_matching_strategy == "account_ref" %}
+### Account Reference Matching
+1. Parse `BillRefNumber` / `AccountReference`
+2. Match against invoice numbers (`INV-2026-001`) or customer numbers (`CUST-12345`)
+3. Fallback → phone number matching
+{% elif payment_matching_strategy == "amount_and_phone" %}
+### Phone + Amount Matching
+1. Match by phone number
+2. Match the amount against outstanding invoices for that customer
+3. If exact amount matches one invoice → high confidence
+4. If multiple matches → flag for manual review
+{% elif payment_matching_strategy == "manual" %}
+### Manual Matching
+1. All payments stored as `unmatched`
+2. Admin dashboard shows unmatched payments
+3. Staff assigns via `POST /api/payments/{id}/match`
+{% endif %}
+
+---
+
+## 6. Confirmation SMS After Payment
+
+After a payment is successfully matched and reconciled, send a confirmation SMS to the customer:
+
+**Trigger:** Payment status transitions to `reconciled`
+**Template (English):**
+```
+Hello {{customer_name}}, we have received your M-Pesa payment of KES {{amount}} (Ref: {{mpesa_code}}). Your balance is KES {{balance}}. Thank you — {{organization_name}}.
+```
+
+**Implementation:**
+- The `process_payment_task` enqueues a `send_sms_task` with the confirmation template
+- The SMS is inserted into the outbox with `message_type=payment_confirmation`
+- Dedup: the `message_key` includes the `payment_id` so a re-processed payment doesn't send a duplicate confirmation
+
+{% if is_bilingual %}
+### Bilingual Confirmations
+Send the confirmation in the customer's preferred language. Support: {{ languages_labels | join(", ") }}
+{% endif %}
+
+---
+
+## 7. Sandbox vs Production Setup
+
+### Sandbox (Testing)
+
+- **Base URL:** `https://sandbox.safaricom.co.ke`
+- **Credentials:** Obtain from the Daraja portal (https://developer.safaricom.co.ke)
+- **Test shortcodes:** `174379` (test Paybill)
+- **Test phone numbers:** Use the sandbox simulator to approve STK Push
+- **No real money:** All transactions are simulated
+- **C2B URL registration:** Must be called before C2B webhooks work
+
+### Production
+
+- **Base URL:** `https://api.safaricom.co.ke`
+- **Credentials:** Obtain from the Daraja portal after production Go-Live
+- **Go-live process:** Submit production credentials request on the Daraja portal
+- **Real shortcodes:** Your registered Paybill or Till number
+- **HTTPS required:** Webhook URLs must be HTTPS (use Caddy or nginx reverse proxy)
+- **Rate limits:** Daraja API has rate limits — implement exponential backoff
+
+### Environment Switching
+
+```python
+# Controlled by MPESA_ENVIRONMENT env var
+MPESA_BASE_URL = (
+    "https://sandbox.safaricom.co.ke"
+    if os.getenv("MPESA_ENVIRONMENT") == "sandbox"
+    else "https://api.safaricom.co.ke"
+)
+```
+
+---
+
+## 8. Error Handling and Edge Cases
+
+- **STK Push timeout:** If no callback within 60 seconds, query the status via `query_stk_status()`
+- **Duplicate callbacks:** Safaricom may send the same callback twice — idempotent processing handles this
+- **Partial payments:** Customer pays less than the invoice amount — record as partial, keep invoice open
+- **Overpayments:** Customer pays more than owed — record as overpayment, create credit balance
+- **Network failures during STK Push:** If the Daraja API is unreachable{% if conn_offline_capable %} (common in this deployment){% endif %}, queue the STK Push request in the database and retry when connectivity returns
+- **OAuth token refresh failures:** Retry 3 times with backoff; if still failing, alert admin
+
+---
+
+## Deliver
+
+Produce the following M-Pesa integration deliverables:
+
+1. **`app/adapters/mpesa.py`** — `MpesaAdapter` class:
+   - `trigger_stk_push()` — STK Push initiation
+   - `query_stk_status()` — STK Push status query (polling fallback)
+   - `register_c2b_urls()` — C2B URL registration
+
+2. **`app/adapters/daraja_oauth.py`** — `DarajaOAuth` token manager:
+   - `get_token()` with Redis/in-memory caching
+   - Thread-safe refresh
+   - Token expiry handling
+
+3. **`api/webhooks/mpesa.py`** — Webhook routers:
+   - `POST /webhooks/payments/mpesa/stk` — STK Push callback
+   - `POST /webhooks/payments/mpesa/c2b/confirmation` — C2B confirmation
+   - `POST /webhooks/payments/mpesa/c2b/validation` — C2B validation (optional)
+
+4. **`app/payments/matcher.py`** — Payment matching logic:
+   - Implementation of the **{{ payment_matching_strategy | default("phone_number") }}** strategy
+   - Phone normalization utility
+   - Unmatched payment handling
+
+5. **`app/payments/confirmation.py`** — Confirmation SMS:
+   - Template rendering for payment confirmation
+   - Dedup via `message_key` including `payment_id`
+   {% if is_bilingual %}- Bilingual template support ({{ languages_labels | join(", ") }}){% endif %}
+
+6. **`.env.example`** (update) — M-Pesa environment variables:
+   ```
+   MPESA_ENVIRONMENT=sandbox
+   MPESA_CONSUMER_KEY=your_consumer_key
+   MPESA_CONSUMER_SECRET=your_consumer_secret
+   MPESA_PASSKEY=your_passkey
+   MPESA_SHORTCODE=174379
+   MPESA_CALLBACK_URL=https://your-domain.com/webhooks/payments/mpesa/stk
+   MPESA_C2B_CONFIRMATION_URL=https://your-domain.com/webhooks/payments/mpesa/c2b/confirmation
+   MPESA_C2B_VALIDATION_URL=https://your-domain.com/webhooks/payments/mpesa/c2b/validation
+   ```
+
+7. **`docs/MPESA_SETUP.md`** — Setup guide:
+   - Sandbox registration steps
+   - Production Go-Live process
+   - C2B URL registration command
+   - Testing checklist (STK Push, C2B, duplicate callbacks)
+
+8. **`tests/test_mpesa.py`** — Unit and integration tests:
+   - STK Push request construction (password, timestamp)
+   - Callback parsing (success and failure)
+   - C2B confirmation parsing
+   - Payment matching (phone, account ref, amount+phone)
+   - Idempotent processing (duplicate callback)
+   - OAuth token caching and refresh
+   - Confirmation SMS dedup

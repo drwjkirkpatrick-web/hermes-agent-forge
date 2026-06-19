@@ -1,0 +1,513 @@
+{# 01_architecture.prompt.j2
+   System Architecture Prompt
+   
+   This template generates a comprehensive build prompt asking a coding agent
+   to design the system architecture for the agent deployment. It uses feature
+   flags from the interview answers to include only relevant sections.
+   
+   Variables used:
+     - hardware_platform, comm_channels, sms_provider_primary, database_engine
+     - domain_type, domain_description, organization_name
+     - connectivity_profile, power_profile, multi_tenant
+     - Feature flags: needs_sms, needs_payments, needs_mpesa, needs_campaigns,
+       needs_loyalty, needs_credit, needs_segmentation, needs_appointments,
+       needs_callback, needs_hardship, needs_business_hours, needs_quiet_hours,
+       needs_redis, needs_audit_trail, needs_pii_masking, needs_cost_tracking,
+       needs_usb_modem, needs_gpio
+     - Derived: sms_provider_label, db_engine_label, domain_type_label,
+       connectivity_label, power_label, conn_offline_capable, deploy_docker
+#}
+You are a senior software architect designing a production-grade system for deployment on resource-constrained ARM64 hardware (Raspberry Pi / NVIDIA Jetson). Your task is to design the complete system architecture for a {{ domain_type_label | default(domain_type) }} agent serving {{ organization_name | default("the organization") }}.
+
+This is a real-world deployment — not a toy project. The system must run 24/7 on edge hardware, handle unreliable connectivity and power, and be maintainable by a single technician.
+
+---
+
+## 1. Project Context
+
+**Organization:** {{ organization_name | default("the organization") }}
+**Domain:** {{ domain_type_label | default(domain_type) }}
+**Description:** {{ domain_description | default("SMS-based customer engagement agent") }}
+
+The system is a headless backend service that automates customer communication{% if needs_sms %} via SMS{% endif %}{% if needs_payments %}, processes payments{% endif %}, and provides two-way interaction for end users who may only have feature phones.
+
+### Hardware Platform
+- **Target hardware:** {{ hardware_platform }}
+- **Architecture:** ARM64 (aarch64)
+- **Deployment context:** Edge device running Docker on Linux
+
+### Connectivity Profile
+- **Internet reliability:** {{ connectivity_label | default(connectivity_profile) }}
+{% if conn_offline_capable %}
+- **Critical:** The system must operate during internet outages. Messages queue locally and flush when connectivity returns. All critical processing must happen locally without depending on cloud APIs being available.
+{% else %}
+- **Assumption:** Cloud APIs (SMS provider, payment gateways) are generally reachable. Standard retry logic is sufficient.
+{% endif %}
+
+### Power Environment
+- **Power situation:** {{ power_label | default(power_profile) }}
+{% if power_profile == "frequent_outages" or power_profile == "solar_primary" %}
+- **Critical:** The system must auto-recover from power failures. This includes PostgreSQL WAL replay, systemd Restart=always, and reconciliation of stuck/stale messages after unexpected shutdowns.
+{% elif power_profile == "occasional_outages" %}
+- **Important:** Occasional power outages expected. Need UPS recommendations, systemd Restart=always, and WAL configuration for crash recovery.
+{% else %}
+- **Power is stable** — standard setup, no special power resilience needed beyond basic restart-on-failure.
+{% endif %}
+
+### Multi-Tenancy
+{% if multi_tenant %}
+- **Multi-tenant:** This deployment serves multiple organizations with isolated data. Every table must include a `tenant_id` column with row-level isolation enforced at the query layer. Tenant context is resolved from API keys or subdomain.
+{% else %}
+- **Single-tenant:** One organization per deployment. No tenant isolation needed.
+{% endif %}
+
+---
+
+## 2. Communication Channels
+
+The agent must support the following communication channels:
+
+{% if needs_sms %}
+### SMS (Primary Channel)
+- **SMS Provider:** {{ sms_provider_label | default(sms_provider_primary) }}
+- **Direction:** Two-way (inbound keyword parsing + outbound messages)
+- **Why SMS:** Universal reach — works on every phone, no internet required on the customer end
+{% if needs_usb_modem %}
+- **USB Modem:** A USB GSM modem is available for local SMS (AT commands). This enables fully offline operation — messages can be sent/received without internet connectivity via a local SIM card.
+{% endif %}
+{% if needs_cost_tracking %}
+- **Cost Tracking:** Per-message cost tracking with daily budget caps. Track KES/USD per SMS segment and enforce spending limits.
+{% endif %}
+{% endif %}
+{% if needs_telegram %}
+
+### Telegram
+- Rich messaging channel for smartphone users
+- Requires internet on both ends
+- Bot API for command handling
+{% endif %}
+{% if needs_whatsapp %}
+
+### WhatsApp Business API
+- Popular messaging app integration
+- Requires WhatsApp Business account and API credentials
+{% endif %}
+{% if needs_ussd %}
+
+### USSD
+- Session-based interactive menus (e.g., *123#)
+- Works on all phones — common in Africa
+- Requires USSD gateway integration
+{% endif %}
+{% if needs_voice %}
+
+### Voice (IVR)
+- For users who can't read or prefer voice
+- Phone call integration with IVR menus
+{% endif %}
+{% if needs_email %}
+
+### Email
+- Admin notifications and email-capable users
+- SMTP integration
+{% endif %}
+{% if needs_api %}
+
+### REST API / Web Dashboard
+- Admin dashboard for management
+- CSV import, message monitoring, configuration
+{% endif %}
+
+---
+
+## 3. Technology Stack
+
+Design the architecture around the **SMS-first-agent pattern** (battle-tested on Raspberry Pi):
+
+| Component | Technology | Purpose |
+|-----------|-----------|---------|
+| Web Framework | FastAPI (Python 3.12+) | REST API, webhooks, admin endpoints |
+| Task Queue | Celery + Redis | Background jobs (reminders, sends, reconciliation) |
+| Database | {{ db_engine_label | default(database_engine) }} | State, outbox, audit log |
+| Scheduler | Celery Beat | Periodic jobs (daily reminders, campaign triggers) |
+{% if needs_sms %}
+| SMS Gateway | {{ sms_provider_label | default(sms_provider_primary) }} | Message delivery |
+{% endif %}
+{% if needs_payments %}
+| Payments | {{ payment_providers | join(", ") }} | Payment collection + reconciliation |
+{% endif %}
+| Deployment | Docker Compose | ARM64-ready containers |
+| ORM | SQLAlchemy 2.0 | Database models and queries |
+| Migrations | Alembic | Schema versioning |
+
+### Why This Stack (Reference Architecture)
+
+This pattern is inherited from the **SMS-first-agent** and **SMS-tuition-agent** projects — production systems running on Raspberry Pi 4/5 in Kenya. The key design principles:
+
+1. **Transactional Outbox Pattern** — every send decision is persisted atomically before the actual SMS is dispatched. No orphaned or duplicate messages.
+2. **Worker Row Locking** — Celery workers claim messages using `SELECT ... FOR UPDATE SKIP LOCKED`. Two workers can never send the same message.
+3. **State Machine** — messages follow: `pending → sending → sent → delivered` (with `failed`, `unknown_delivery` branches). Terminal states are immutable.
+4. **Reconciliation Loop** — a background job resolves `unknown_delivery` messages by querying the provider before any retry.
+5. **Audit Trail** — every send, retry, suppression, and inbound message is logged immutably.
+
+---
+
+## 4. Service Architecture
+
+Design a Docker Compose architecture with the following services:
+
+```
+┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
+│  Admin / API    │────▶│  FastAPI App    │────▶│  {{ db_engine_label | default(database_engine) }}  │
+│  (Dashboard)    │     │  (REST + Webhooks)│    │  (State+Outbox) │
+└─────────────────┘     └─────────────────┘     └─────────────────┘
+                               │                       │
+                               ▼                       ▼
+                        ┌─────────────┐         ┌─────────────┐
+                        │  Celery     │◀────────│  Redis      │
+                        │  Workers    │         │  (Broker)   │
+                        └─────────────┘         └─────────────┘
+                               │
+                               ▼
+                        ┌─────────────┐
+                        │  SMS        │
+                        │  Provider   │
+                        └─────────────┘
+```
+
+### Docker Services
+Design a `docker-compose.yml` with these services:
+
+{% for service in docker_services %}
+- **{{ service }}**{% if service == "app" %} — FastAPI application server (uvicorn behind gunicorn){% endif %}{% if service == "worker" %} — Celery worker process (consumes tasks from Redis){% endif %}{% if service == "redis" %} — Redis 7 (message broker + cache){% endif %}{% if service == "db" %} — {{ db_engine_label | default(database_engine) }} database (local on Pi){% endif %}
+{% endfor %}
+{% if needs_usb_modem %}
+- **modem** — USB modem manager service (gammu or custom AT command handler)
+{% endif %}
+
+### Resource Constraints (ARM64 / Raspberry Pi)
+- Each container should have memory limits set in docker-compose.yml
+- PostgreSQL `shared_buffers` should be tuned for available RAM (25% of total)
+- Celery worker concurrency should be conservative (2-4 workers on Pi 4, 4-8 on Pi 5)
+- Use `--max-tasks-per-child` to prevent memory leaks in workers
+
+---
+
+## 5. Feature Scope
+
+Design the architecture to support the following features:
+
+{% if needs_sms %}
+### 5.1 SMS Engine
+- Outbound SMS sending with provider adapter pattern
+- Inbound SMS webhook handler for keyword parsing
+- Two-way SMS (if enabled)
+- SMS cost tracking per segment (GSM-7 / UCS-2)
+{% endif %}
+
+{% if needs_payments %}
+### 5.2 Payment Processing
+{% if needs_mpesa %}
+- M-Pesa STK Push and/or C2B integration
+- Payment webhook handler
+- Reconciliation of payments to customer accounts
+{% endif %}
+{% if needs_stripe %}
+- Stripe payment integration
+- Card payment webhooks
+{% endif %}
+{% if needs_flutterwave %}
+- Flutterwave payment integration
+{% endif %}
+- Payment matching to customer accounts
+- Idempotent payment processing (prevent double-crediting)
+{% endif %}
+
+{% if needs_campaigns %}
+### 5.3 Campaign Engine
+- Bulk promotional SMS to customer segments
+- Frequency caps (max N messages per customer per day/week)
+- Scheduled campaign execution
+- Campaign performance metrics (delivery rate, opt-out rate)
+{% endif %}
+
+{% if needs_loyalty %}
+### 5.4 Loyalty Points
+- Track customer loyalty points
+- Points accrual on purchases
+- SMS points balance updates
+- Points redemption workflow
+{% endif %}
+
+{% if needs_credit %}
+### 5.5 Credit / Layaway Tracking
+- Track customer outstanding balances
+- Installment payment schedules
+- Due date tracking with reminder triggers
+- Credit limit enforcement
+{% endif %}
+
+{% if needs_segmentation %}
+### 5.6 Customer Segmentation
+- Tag-based segmentation (VIP, at-risk, new, dormant)
+- Location-based segmentation
+- Purchase history segmentation
+- Last-visit recency segmentation
+- Segment-targeted campaigns
+{% endif %}
+
+{% if needs_appointments %}
+### 5.7 Appointment Booking
+- SMS-based appointment booking (BOOK keyword)
+- Appointment reminder scheduling
+- Appointment confirmation/rescheduling
+- Calendar integration
+{% endif %}
+
+{% if needs_callback %}
+### 5.8 Callback Requests
+- Customer texts CALL to request staff callback
+- Callback queue with SLA timers
+- Escalation if SLA is breached
+- Staff assignment and notification
+{% endif %}
+
+{% if needs_hardship %}
+### 5.9 Hardship / Extension Workflow
+- Customer texts EXTENSION to request payment terms
+- Hardship request queue
+- Staff review and approval workflow
+- Credit terms modification
+{% endif %}
+
+{% if needs_business_hours %}
+### 5.10 Business Hours Awareness
+- Messages scheduled outside business hours are deferred to next business day
+- Configurable operating hours per day of week
+- Holiday calendar support
+{% endif %}
+
+{% if needs_quiet_hours %}
+### 5.11 Quiet Hours
+- No SMS during configured quiet hours (e.g., 21:00–07:00)
+- Messages queued during quiet hours are held until the window opens
+- Per-tenant quiet hours configuration (if multi-tenant)
+{% endif %}
+
+{% if needs_audit_trail %}
+### 5.12 Audit Trail
+- Immutable, append-only audit log of all actions
+- Every send, payment, config change, and inbound message logged
+- Queryable by date range, entity, and action type
+- Retention policy enforcement
+{% endif %}
+
+{% if needs_pii_masking %}
+### 5.13 PII Masking
+- Phone numbers masked in logs (e.g., `0712***456`)
+- Names masked in admin views (e.g., `J*** D***`)
+- Full PII visible only to authorized roles
+- Masking applied at the serialization layer
+{% endif %}
+
+{% if needs_gpio %}
+### 5.14 GPIO / Hardware Integration
+- Interface with GPIO sensors, relays, or LEDs
+- Hardware status indicators (e.g., LED shows queue health)
+- Sensor data integration into business logic
+{% endif %}
+
+---
+
+## 6. Data Flow Architecture
+
+Design the data flow for the following critical paths:
+
+### Outbound Message Flow
+```
+Trigger (scheduler/inbound/API) 
+  → Compute candidates (business logic)
+  → Apply suppression rules (paid? opted out? quiet hours?)
+  → Generate deterministic message key (dedup)
+  → Insert into outbox (transactional)
+  → Celery worker picks up (FOR UPDATE SKIP LOCKED)
+  → Send via provider adapter
+  → Update status (sent / failed / unknown_delivery)
+  → Delivery callback updates to delivered
+```
+
+### Inbound Message Flow
+```
+Provider webhook → FastAPI endpoint
+  → Authenticate request
+  → Deduplicate by provider_event_id
+  → Parse keyword / intent
+  → Execute business logic
+  → Generate response message
+  → Insert response into outbox
+```
+
+{% if needs_payments %}
+### Payment Reconciliation Flow
+```
+Payment webhook → FastAPI endpoint
+  → Verify authenticity (signature / token)
+  → Deduplicate by transaction reference
+  → Match to customer account
+  → Update invoice/balance
+  → Trigger confirmation SMS
+  → Suppress pending reminders for paid invoices
+```
+{% endif %}
+
+---
+
+## 7. Reliability & Resilience
+
+{% if conn_offline_capable %}
+### Offline-First Design
+- All critical processing happens locally (no cloud dependency for core logic)
+- Connectivity watcher monitors internet status
+- Outbox holds messages during outages
+- Backlog flush strategy: messages sent when connectivity returns
+- Local SQLite/PostgreSQL is the source of truth (not a cloud DB)
+{% endif %}
+
+### Crash Recovery
+- PostgreSQL WAL configuration for crash recovery
+- systemd `Restart=always` for all services
+- Reconciliation loop handles stuck `sending` messages
+- Idempotent operations throughout (safe to retry)
+
+### Anti-Duplicate Architecture
+{% if anti_dup_full %}
+**Full 12-layer anti-duplicate algorithm** (recommended for production):
+1. Deterministic message keys (same inputs → same key)
+2. Database UNIQUE constraint on message_key
+3. `ON CONFLICT DO NOTHING` on insert
+4. Transactional outbox (decision + message in one transaction)
+5. `FOR UPDATE SKIP LOCKED` worker claiming
+6. Status state machine (no terminal-state retries)
+7. Provider-side idempotency (client_message_id)
+8. Provider API idempotent behavior
+9. Webhook deduplication (provider_event_id UNIQUE)
+10. Reconciliation before retry
+11. Business logic suppression (paid invoices → no candidates)
+12. Audit trail verification
+{% elif anti_dup_standard %}
+**Standard 6-layer anti-duplicate algorithm**:
+1. Deterministic message keys
+2. Database UNIQUE constraint
+3. `ON CONFLICT DO NOTHING`
+4. `FOR UPDATE SKIP LOCKED` worker claiming
+5. Status state machine
+6. Business logic suppression
+{% elif anti_dup_basic %}
+**Basic 3-layer anti-duplicate**:
+1. Deterministic message keys
+2. Database UNIQUE constraint
+3. Status check before send
+{% else %}
+**No formal anti-duplicate** — implement basic idempotency at the application level only.
+{% endif %}
+
+---
+
+## 8. Project Structure
+
+Design the project with this directory layout (adapt the SMS-first-agent pattern):
+
+```
+project/
+├── prd/                    # Product requirements document
+├── docs/                   # Compliance, deployment guides
+├── design/                 # Architecture decision records
+├── api/                    # FastAPI routers (webhooks, admin, health)
+├── workers/                # Celery tasks (reminders, sends, reconciliation)
+├── domain/                 # Business logic (models, services, templates)
+├── adapters/               # External integrations (SMS, payments)
+├── infra/                  # Database, Redis, settings, audit
+├── scheduler/              # Celery Beat schedule definitions
+├── tests/                  # Unit and integration tests
+├── alembic/                # Database migrations
+├── deploy/                 # ARM64 deployment + power resilience
+├── scripts/                # CLI tools (CSV import, admin scripts)
+├── docker-compose.yml
+├── Dockerfile
+├── .env.example
+├── pyproject.toml
+└── README.md
+```
+
+---
+
+## 9. Configuration Management
+
+Design the `.env` configuration system with these categories:
+
+{% if needs_sms %}
+- **SMS Provider:** API keys, sender ID, sender name for {{ sms_provider_label | default(sms_provider_primary) }}
+{% endif %}
+{% if needs_payments %}
+- **Payment Provider:** API keys, webhook secrets, callback URLs for {{ payment_providers | join(", ") }}
+{% endif %}
+- **Database:** Connection string, pool size, connection timeout
+{% if needs_redis %}
+- **Redis:** URL, password, database number
+{% endif %}
+- **Timezone:** {{ timezone | default("Africa/Nairobi") }}
+- **Currency:** {{ currency | default("KES") }}
+- **Languages:** {{ languages | join(", ") }}
+- **Business Hours:** Operating hours configuration
+- **Quiet Hours:** Quiet hours window
+- **Cost Tracking:** Daily SMS budget cap, cost per segment
+- **Compliance:** Opt-out text, retention period
+
+---
+
+## Deliver
+
+Produce the following architecture deliverables:
+
+1. **Architecture Document** (`design/architecture.md`) — Complete system architecture with:
+   - Component diagram (ASCII art or mermaid)
+   - Data flow diagrams for outbound, inbound{% if needs_payments %}, and payment{% endif %} paths
+   - Service responsibilities table
+   - Technology choices with rationale
+
+2. **Docker Compose File** (`docker-compose.yml`) — Production-ready with:
+   - All services defined (app, worker{% if needs_redis %}, redis{% endif %}{% if db_is_local %}, db{% endif %})
+   - ARM64-compatible images (use `--platform linux/arm64`)
+   - Memory limits and resource constraints
+   - Health checks for each service
+   - Volume mappings for data persistence
+   - Network configuration
+
+3. **Dockerfile** — Multi-stage build:
+   - Python 3.12 slim ARM64 base
+   - Requirements installation
+   - Non-root user for security
+   - Health check endpoint
+
+4. **Project Skeleton** — Directory structure with:
+   - `__init__.py` files
+   - Empty module stubs for each component
+   - `pyproject.toml` with all dependencies
+
+5. **Environment Template** (`.env.example`) — All required environment variables with:
+   - Descriptive comments
+   - Default values where safe
+   - Placeholder values for secrets
+
+6. **Settings Module** (`infra/settings.py`) — Pydantic Settings class:
+   - Type-safe configuration loading from env vars
+   - Validation rules
+   - Feature flag properties (e.g., `needs_payments`, `needs_sms`)
+
+7. **Health Check Endpoint** (`api/health.py`) — FastAPI router with:
+   - Database connectivity check
+   {% if needs_redis %}- Redis connectivity check{% endif %}
+   - Worker heartbeat status
+   - SMS provider reachability (optional, cached)
+
+Produce production-ready code, not pseudo-code. Include proper error handling, logging, and type annotations throughout.

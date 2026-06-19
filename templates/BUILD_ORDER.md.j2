@@ -1,0 +1,90 @@
+{# BUILD_ORDER.md.j2
+   Build order document.
+
+   Lists prompts in sequence with dependencies. Rendered with project_name
+   and prompt_ids passed explicitly by PromptGenerator._generate_build_order().
+
+   Variables used:
+     - project_name (passed explicitly by generator)
+     - prompt_ids (passed explicitly by generator — list of rendered prompt IDs)
+#}
+# Build Order — {{ project_name | default("Hermes Agent") }}
+
+This document defines the recommended order for executing the generated build prompts. Each prompt builds on the outputs of previous prompts. Follow this sequence when feeding prompts to a coding agent.
+
+---
+
+## Execution Sequence
+
+{# Build the ordered list. The prompt_ids are sorted by the generator, but
+   we want a logical execution order, not just numeric order. We define the
+   canonical order here and filter to only those present in prompt_ids. #}
+
+{% set canonical_order = [
+    "01_architecture",
+    "02_data_model",
+    "03_reminder_engine",
+    "04_sms_templates",
+    "05_inbound_workflow",
+    "06_payment_reconciliation",
+    "07_callback_hardship",
+    "08_scheduler",
+    "09_security_compliance",
+    "11_mpesa_integration",
+    "12_offline_resilience",
+    "13_campaign_engine",
+    "14_usb_modem",
+    "15_deployment_runbook",
+    "10_mvp_scaffold"
+] %}
+
+| Step | Prompt | Depends On | Description |
+|------|--------|------------|-------------|
+{% set step = 0 %}
+{% for prompt_id in canonical_order %}
+{% if prompt_id in prompt_ids %}
+{% set step = step + 1 %}
+| {{ step }} | `{{ prompt_id }}.prompt` | {% if prompt_id == "01_architecture" %}—{% elif prompt_id == "02_data_model" %}Step 1{% elif prompt_id == "03_reminder_engine" %}Steps 1–2{% elif prompt_id == "04_sms_templates" %}Step 2{% elif prompt_id == "05_inbound_workflow" %}Steps 1–2{% elif prompt_id == "06_payment_reconciliation" %}Step 2{% elif prompt_id == "07_callback_hardship" %}Steps 1–2{% elif prompt_id == "08_scheduler" %}Steps 1–3{% elif prompt_id == "09_security_compliance" %}Step 2{% elif prompt_id == "10_mvp_scaffold" %}All previous{% elif prompt_id == "11_mpesa_integration" %}Steps 2, 6{% elif prompt_id == "12_offline_resilience" %}Steps 1, 8{% elif prompt_id == "13_campaign_engine" %}Steps 2, 3{% elif prompt_id == "14_usb_modem" %}Step 1{% elif prompt_id == "15_deployment_runbook" %}All previous{% endif %} | {% if prompt_id == "01_architecture" %}System architecture, Docker Compose, project structure{% elif prompt_id == "02_data_model" %}Database schema, models, migrations{% elif prompt_id == "03_reminder_engine" %}Reminder rules engine, candidate generation, suppression{% elif prompt_id == "04_sms_templates" %}SMS message templates, multi-language{% elif prompt_id == "05_inbound_workflow" %}Inbound SMS parsing, keyword routing{% elif prompt_id == "06_payment_reconciliation" %}Payment processing, matching, idempotency{% elif prompt_id == "07_callback_hardship" %}Callback + hardship workflows{% elif prompt_id == "08_scheduler" %}Celery Beat, workers, queues, DLQ{% elif prompt_id == "09_security_compliance" %}Threat model, security checklist, compliance{% elif prompt_id == "10_mvp_scaffold" %}Complete end-to-end MVP scaffold (master prompt){% elif prompt_id == "11_mpesa_integration" %}M-Pesa Daraja API integration{% elif prompt_id == "12_offline_resilience" %}Offline-first connectivity, power recovery{% elif prompt_id == "13_campaign_engine" %}Campaign + segmentation engine{% elif prompt_id == "14_usb_modem" %}USB GSM modem integration{% elif prompt_id == "15_deployment_runbook" %}Deployment, CI/CD, monitoring, pilot{% endif %} |
+{% endif %}
+{% endfor %}
+
+---
+
+## Phases
+
+### Phase 1: Foundation (Steps 1–2)
+Start with **architecture** and **data model**. These define the project structure and database schema that everything else builds on. Commit the scaffold and migrations before moving on.
+
+### Phase 2: Core Logic (Steps 3–5)
+Build the **reminder engine**, **SMS templates**, and **inbound workflow**. These are the core business logic — the "brain" of the agent. At this point you should be able to send and receive SMS.
+
+### Phase 3: Payments & Workflows (Steps 6–7)
+{% if "06_payment_reconciliation" in prompt_ids %}Add **payment reconciliation** (if applicable). {% endif %}{% if "07_callback_hardship" in prompt_ids %}Add **callback/hardship workflows**. {% endif %}These extend the system with financial and human-in-the-loop features.
+
+### Phase 4: Infrastructure (Steps 8–9)
+Build the **scheduler** and **security/compliance** layer. The scheduler makes everything run automatically; the security layer ensures it's safe to operate.
+
+### Phase 5: Advanced Features (Steps 10–13, as applicable)
+{% if "11_mpesa_integration" in prompt_ids %}- **M-Pesa integration** — Detailed Daraja API integration{% endif %}
+{% if "12_offline_resilience" in prompt_ids %}- **Offline resilience** — Connectivity watcher, power recovery{% endif %}
+{% if "13_campaign_engine" in prompt_ids %}- **Campaign engine** — Bulk SMS, segments, frequency caps{% endif %}
+{% if "14_usb_modem" in prompt_ids %}- **USB modem** — Local SIM SMS via AT commands{% endif %}
+
+### Phase 6: Deployment (Step 14–15)
+{% if "15_deployment_runbook" in prompt_ids %}**Deployment runbook** — Docker/systemd setup, CI/CD, monitoring, pilot checklist. Run this when you're ready to deploy.{% endif %}
+
+**MVP scaffold** (step 10) can be run at any point — it's a master prompt that references all the others. Use it if you want a single comprehensive prompt instead of feeding them one by one.
+
+---
+
+## Tips
+
+1. **Commit after each step.** Each prompt produces a cohesive set of files. Commit them so you can roll back if a later prompt introduces issues.
+
+2. **Run tests after each step.** If a prompt includes test files, run them before moving to the next step.
+
+3. **The MVP scaffold (step 10) is optional.** If you've been feeding prompts sequentially, the MVP scaffold is largely a recap. Use it if you want a single-shot generation instead.
+
+4. **Some prompts are conditional.** Prompts 11–14 only appear if the relevant features were selected during the interview. If they're not in your `prompts/` directory, they were intentionally skipped.
+
+5. **The scaffold files** (`.env.example`, `docker-compose.yml`, `PRODUCT_REQUIREMENTS.md`) are generated alongside the prompts. Use them as starting points — the architecture prompt will refine them.

@@ -1,0 +1,77 @@
+# ==============================================================================
+# Question Bank: Inbound Keywords / Commands
+# Determines which SMS keywords or commands users can text in.
+# Answers feed into: inbound workflow prompt, templates
+# ==============================================================================
+
+category: keywords
+label: "Inbound Keywords / Commands"
+description: "What can users text in?"
+show_if:
+  comm_channels: [sms, ussd, whatsapp]
+  two_way: true
+
+questions:
+
+  - id: inbound_keywords
+    text: "Which inbound keywords should the agent recognize?"
+    type: multi_choice
+    required: true
+    choices:
+      - value: STATUS
+        label: "STATUS — Check account/balance/status"
+        hint: "Reply with current account status"
+      - value: PAID
+        label: "PAID — Payment claim (customer says they paid)"
+        hint: "Triggers payment reconciliation"
+      - value: CALL
+        label: "CALL — Request a callback from staff"
+        hint: "Creates callback request in queue"
+      - value: HELP
+        label: "HELP — List available commands"
+        hint: "Sends list of all keywords"
+      - value: STOP
+        label: "STOP — Opt out of all SMS"
+        hint: "Required for compliance in most jurisdictions"
+      - value: START
+        label: "START — Opt back in"
+        hint: "Re-enables SMS for the customer"
+      - value: PROMO
+        label: "PROMO — Request current promotions"
+        hint: "Sends active promotional messages"
+      - value: POINTS
+        label: "POINTS — Check loyalty points balance"
+        hint: "Sends current points total"
+      - value: BOOK
+        label: "BOOK — Book an appointment"
+        hint: "Starts appointment booking flow"
+      - value: HOURS
+        label: "HOURS — Check business hours"
+        hint: "Replies with operating hours"
+      - value: LOCATION
+        label: "LOCATION — Get business address"
+        hint: "Replies with physical address"
+      - value: EXTENSION
+        label: "EXTENSION — Request payment terms extension"
+        hint: "Starts hardship/credit terms workflow"
+      - value: BALANCE
+        label: "BALANCE — Check credit/layaway balance"
+        hint: "Sends outstanding balance"
+      - value: ORDER
+        label: "ORDER — Check order status"
+        hint: "For retail — order tracking"
+      - value: custom
+        label: "Custom keywords (specify in description)"
+        hint: "Add your own keywords"
+    feeds_into: [inbound_workflow, templates]
+
+  - id: keyword_language_variants
+    text: "Do you need localized keyword variants (e.g., Swahili keywords)?"
+    type: boolean
+    required: false
+    default: false
+    depends_on:
+      # Show if any non-English language is selected
+      languages: [sw, fr, am, ha, yo, ig, ar, pt]
+    hint: "e.g., LIPA for PAID, SALIO for STATUS, PIGA for CALL (Swahili)"
+    feeds_into: [inbound_workflow, templates]

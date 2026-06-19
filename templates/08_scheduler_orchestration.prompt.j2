@@ -1,0 +1,379 @@
+{# 08_scheduler_orchestration.prompt.j2
+   Scheduler + Job Orchestration Prompt
+
+   Generates a prompt asking the coding agent to design the scheduling layer:
+   Celery Beat schedule, worker architecture, queue/topic design, dead-letter
+   queue, retry policy, and observability metrics. Includes Celery Beat schedule
+   when Redis is in use; falls back to APScheduler / cron guidance otherwise.
+
+   Variables used:
+     - timezone, features_reminders, features_quiet_hours, features_business_hours
+     - connectivity_profile, connectivity_check_interval, backlog_flush_strategy
+     - anti_dup_level, dedup_strategy, needs_redis
+     - hardware_platform, sms_provider_primary, currency, languages
+     - needs_campaigns, needs_payments, needs_callback, needs_hardship,
+       needs_appointments, needs_cost_tracking, needs_audit_trail
+     - Derived: conn_offline_capable, anti_dup_full, anti_dup_standard,
+       anti_dup_basic, anti_dup_none
+#}
+You are a senior software architect designing the **Scheduler and Job Orchestration Layer** for a {{ domain_type_label | default(domain_type) }} agent serving {{ organization_name | default("the organization") }}. This layer decides *when* background work runs — daily reminder sweeps, payment reconciliation loops, campaign dispatch, backlog flushing, and health checks. It runs on a {{ hardware_platform }} under Docker, and it must be deterministic, observable, and resilient to power failures and connectivity drops.
+
+The deployment timezone is **{{ timezone | default("Africa/Nairobi") }}**. All schedules must be expressed in that timezone so that "06:00" means 06:00 local time, not UTC.
+
+---
+
+## 1. Scheduling Requirements
+
+### Reminder Types to Schedule
+
+The following reminder types are enabled and each needs a schedule entry:
+
+{% if features_reminders %}
+{% for reminder in features_reminders %}
+{% if reminder == "due_14" %}
+- **`due_14`** — 14-day upcoming reminder. Run daily; select entities whose due date is exactly 14 days away.
+{% elif reminder == "due_3" %}
+- **`due_3`** — 3-day reminder. Run daily; select entities whose due date is exactly 3 days away.
+{% elif reminder == "due_today" %}
+- **`due_today`** — Day-of reminder. Run daily; select entities whose due date is today.
+{% elif reminder == "late_notice" %}
+- **`late_notice`** — Late payment notice. Run daily; escalate cadence (Day 1, 7, 14, 30 after due date).
+{% elif reminder == "appointment" %}
+- **`appointment`** — Appointment reminders. Run hourly; send 24h-ahead and 2h-ahead reminders.
+{% elif reminder == "medication" %}
+- **`medication`** — Medication adherence. Run per medication schedule (daily, twice daily, weekly).
+{% elif reminder == "custom_schedule" %}
+- **`custom_schedule`** — Custom scheduled reminders. Schedule is stored in the database and editable via admin API.
+{% endif %}
+{% endfor %}
+{% else %}
+- No reminder types were selected — design the scheduler so reminders can be added later without code changes.
+{% endif %}
+
+### Quiet Hours and Business Hours
+
+{% if needs_quiet_hours %}
+- **Quiet hours are enabled.** No outbound SMS during the configured quiet window (e.g., 21:00–07:00 {{ timezone | default("Africa/Nairobi") }}). Messages generated during quiet hours must be held in the outbox with `status=deferred` and released when the quiet window opens.
+{% endif %}
+{% if needs_business_hours %}
+- **Business hours are enabled.** Messages scheduled outside operating hours are deferred to the next business day. Support per-day-of-week operating hours and a holiday calendar.
+{% endif %}
+
+### Connectivity-Aware Scheduling
+
+- **Connectivity profile:** {{ connectivity_label | default(connectivity_profile) }}
+{% if conn_offline_capable %}
+- **Critical:** When the connectivity watcher reports offline, the scheduler must *pause outbound send tasks* but continue to *generate* outbox rows (so decisions are captured). A separate backlog-flush task runs when connectivity returns.
+- **Backlog flush strategy:** {{ backlog_flush_strategy | default("throttled") }}
+  {% if backlog_flush_strategy == "immediate" %}
+    - Send all pending messages immediately on reconnection. Risk: provider rate limits. Only use for small backlogs.
+  {% elif backlog_flush_strategy == "throttled" %}
+    - Send N messages per second (configurable) to respect provider rate limits. Recommended.
+  {% elif backlog_flush_strategy == "prioritized" %}
+    - Send payment confirmations first, then time-sensitive reminders, then promotional campaigns.
+  {% endif %}
+{% else %}
+- Cloud APIs are assumed reachable. Standard retry logic is sufficient; no connectivity watcher is required for the scheduler.
+{% endif %}
+
+---
+
+## 2. Scheduler Technology
+
+{% if needs_redis %}
+### Celery + Celery Beat (Primary)
+
+Use **Celery Beat** as the periodic task scheduler, backed by Redis. Beat enqueues tasks on a fixed schedule; Celery workers consume them.
+
+- **Beat process:** A single `celery -A app.worker beat` process (run in its own container or systemd unit).
+- **Schedule storage:** Use the `django-celery-beat` style `DatabaseScheduler` OR a static `beat_schedule` dict in `app/worker/celery_app.py`. If schedules must be editable at runtime (admin UI), use the database-backed scheduler.
+- **Timezone:** Set `CELERY_TIMEZONE = "{{ timezone | default("Africa/Nairobi") }}"` and `CELERY_ENABLE_UTC = True`. Beat converts schedule times to UTC internally but fires at the correct local time.
+
+### Celery Beat Schedule
+
+Design a `beat_schedule` dictionary covering every periodic job. Each entry must specify: task name, schedule (crontab or interval), queue, and options.
+
+```python
+from celery.schedules import crontab
+
+beat_schedule = {
+    # ─── Daily reminder sweep (06:00 local) ──────────────────────────────
+    "daily-reminder-sweep": {
+        "task": "app.workers.reminders.run_reminder_engine",
+        "schedule": crontab(hour=6, minute=0),
+        "options": {"queue": "reminders"},
+    },
+{% if needs_payments %}
+    # ─── Payment reconciliation (every 5 min) ───────────────────────────
+    "payment-reconciliation-loop": {
+        "task": "app.workers.payments.reconcile_unknown_deliveries",
+        "schedule": crontab(minute="*/5"),
+        "options": {"queue": "payments"},
+    },
+{% endif %}
+{% if needs_campaigns %}
+    # ─── Campaign dispatch (every 10 min) ───────────────────────────────
+    "campaign-dispatch-batch": {
+        "task": "app.workers.campaigns.dispatch_batch",
+        "schedule": crontab(minute="*/10"),
+        "options": {"queue": "campaigns"},
+    },
+{% endif %}
+{% if conn_offline_capable %}
+    # ─── Connectivity check (every {{ connectivity_check_interval | default("30") }} sec) ──
+    "connectivity-check": {
+        "task": "app.workers.system.check_connectivity",
+        "schedule": float({{ connectivity_check_interval | default("30") }}),
+        "options": {"queue": "system"},
+    },
+    # ─── Backlog flush (every 1 min when online) ─────────────────────────
+    "backlog-flush": {
+        "task": "app.workers.system.flush_backlog",
+        "schedule": crontab(minute="*/1"),
+        "options": {"queue": "system"},
+    },
+{% endif %}
+{% if needs_cost_tracking %}
+    # ─── Daily SMS cost report (23:55 local) ────────────────────────────
+    "daily-cost-report": {
+        "task": "app.workers.reports.daily_sms_cost",
+        "schedule": crontab(hour=23, minute=55),
+        "options": {"queue": "reports"},
+    },
+{% endif %}
+    # ─── Stuck-message reconciliation (every 15 min) ─────────────────────
+    "stuck-message-reconciliation": {
+        "task": "app.workers.system.reconcile_stuck_messages",
+        "schedule": crontab(minute="*/15"),
+        "options": {"queue": "system"},
+    },
+{% if needs_audit_trail %}
+    # ─── Audit log rotation (daily 00:05) ───────────────────────────────
+    "audit-log-rotation": {
+        "task": "app.workers.system.rotate_audit_log",
+        "schedule": crontab(hour=0, minute=5),
+        "options": {"queue": "system"},
+    },
+{% endif %}
+    # ─── Health check heartbeat (every 30 sec) ───────────────────────────
+    "health-heartbeat": {
+        "task": "app.workers.system.heartbeat",
+        "schedule": 30.0,
+        "options": {"queue": "system"},
+    },
+}
+```
+
+**Notes:**
+- All `crontab` times are in `{{ timezone | default("Africa/Nairobi") }}` because `CELERY_TIMEZONE` is set to that value.
+- The daily reminder sweep at 06:00 must respect quiet hours — it generates outbox rows but the actual send happens only after the quiet window opens (07:00).
+{% else %}
+{# No Redis — fall back to APScheduler or system cron #}
+### APScheduler (No Redis)
+
+Redis is not in use, so Celery Beat is unavailable. Use **APScheduler** in-process with the FastAPI application, or fall back to system **cron** invoking CLI entry points.
+
+- **APScheduler** with `AsyncIOScheduler` and `CronTrigger(timezone="{{ timezone | default("Africa/Nairobi") }}")`.
+- Schedule the same jobs as above (daily reminder sweep, reconciliation loop, campaign dispatch, etc.).
+- **Limitation:** APScheduler runs in the app process — if the app restarts, in-flight jobs are lost. Use it only for lightweight periodic work; long-running work should be enqueued to a background thread pool with size 2–4 on a Pi.
+- **Alternative:** Define a `crontab` file for the technician and document it in `deploy/crontab.example`.
+{% endif %}
+
+---
+
+## 3. Worker Architecture
+
+Design the Celery worker pool (or background thread pool if no Redis) for a {{ hardware_platform }}. Resource limits matter — a Pi 4 has 4 cores and limited RAM.
+
+### Worker Pools and Queues
+
+{% if needs_redis %}
+Separate queues so that a flood of campaign messages cannot starve payment confirmations or reminders:
+
+| Queue | Purpose | Concurrency | Priority |
+|-------|---------|-------------|----------|
+| `reminders` | Daily reminder sweep, due-date triggers | 2 workers | High |
+| `sms_send` | Outbound SMS dispatch (provider API calls) | 4 workers | Medium |
+{% if needs_payments %}| `payments` | Payment webhook processing, reconciliation | 2 workers | High |{% endif %}
+{% if needs_campaigns %}| `campaigns` | Campaign batch dispatch | 2 workers | Low |{% endif %}
+| `system` | Connectivity check, backlog flush, heartbeat | 1 worker | Medium |
+{% if needs_cost_tracking %}| `reports` | Cost reports, audit rotation | 1 worker | Low |{% endif %}
+| `dlq` | Dead-letter queue (failed tasks) | 1 worker | — |
+
+- **Worker command:** `celery -A app.worker worker -Q reminders,sms_send,system --concurrency=4 --max-tasks-per-child=50`
+- **`--max-tasks-per-child`** is mandatory on Pi to prevent memory leaks. Set to 50 for heavy tasks, 200 for light tasks.
+- **Prefetch:** Set `worker_prefetch_multiplier = 1` so a worker doesn't hoard tasks while others are idle.
+- **Acknowledgement:** Use `acks_late = True` and `task_reject_on_worker_lost = True` so tasks are re-delivered if a worker crashes mid-task.
+{% else %}
+- Without Redis, use a single in-process thread pool (size 2–4). Document the limitation: no horizontal scaling, no task persistence across restarts.
+{% endif %}
+
+### Task Claiming (Anti-Duplicate)
+
+{% if anti_dup_full %}
+**Full 12-layer anti-duplicate** is enabled. The scheduler must:
+- Generate a deterministic `message_key` (composite of `entity_id + reminder_type + date`) before inserting into the outbox.
+- Use `INSERT ... ON CONFLICT (message_key) DO NOTHING` so re-runs are idempotent.
+- Workers claim outbox rows with `SELECT ... FOR UPDATE SKIP LOCKED` so two workers never pick the same row.
+- Respect the message state machine: `pending → sending → sent → delivered` (terminal states are immutable; never retry a terminal message).
+{% elif anti_dup_standard %}
+**Standard 6-layer** — deterministic key, UNIQUE constraint, `ON CONFLICT DO NOTHING`, `FOR UPDATE SKIP LOCKED`, state machine, and business-logic suppression.
+{% elif anti_dup_basic %}
+**Basic 3-layer** — deterministic key, UNIQUE constraint, status check before send.
+{% else %}
+No formal anti-duplicate layer — implement basic idempotency at the application level (status check before send).
+{% endif %}
+
+---
+
+## 4. Queue and Topic Design
+
+{% if needs_redis %}
+Use Redis as the Celery broker. Design the key namespace to avoid collisions:
+
+- **Broker:** `redis://redis:6379/0` (DB 0 for broker)
+- **Results backend:** `redis://redis:6379/1` (DB 1 for results — separate from broker)
+- **Queue keys:** `celery:queue:reminders`, `celery:queue:sms_send`, etc.
+- **Scheduled task set:** `celery:beat` (used by Celery Beat)
+- **Cache (optional):** `redis://redis:6379/2` (DB 2 for application cache)
+
+Configure `task_routes` so tasks are automatically routed to the correct queue:
+
+```python
+task_routes = {
+    "app.workers.reminders.*": {"queue": "reminders"},
+    "app.workers.sms.*": {"queue": "sms_send"},
+    "app.workers.payments.*": {"queue": "payments"},
+    "app.workers.campaigns.*": {"queue": "campaigns"},
+    "app.workers.system.*": {"queue": "system"},
+    "app.workers.reports.*": {"queue": "reports"},
+}
+```
+{% endif %}
+
+---
+
+## 5. Dead-Letter Queue (DLQ)
+
+Design a dead-letter queue for tasks that exhaust their retry budget.
+
+- **Trigger:** A task is moved to the DLQ after `max_retries` (default 3) attempts fail.
+- **Storage:** A `failed_tasks` table in the database (survives Redis flushes) with columns: `task_id`, `task_name`, `args`, `kwargs`, `last_error`, `retry_count`, `failed_at`, `original_queue`.
+- **Notification:** On DLQ insertion, emit a structured log event at `ERROR` level{% if "sms_alerts" in (monitoring or []) %} and send an SMS alert to the admin phone{% endif %}.
+- **Replay:** Admin API endpoint `POST /api/admin/dlq/{id}/replay` re-enqueues the task on its original queue.
+- **Retention:** Failed tasks are retained for {{ data_retention_days | default("180") }} days, then purged by the audit rotation job.
+
+```python
+@app.task(bind=True, max_retries=3, default_retry_delay=60)
+def send_sms_task(self, message_id: int):
+    try:
+        # ... send via provider ...
+    except (ProviderError, ConnectionError) as exc:
+        try:
+            raise self.retry(exc=exc, countdown=exponential_backoff(self.request.retries))
+        except self.MaxRetriesExceededError:
+            # Move to DLQ
+            store_failed_task(self.request, exc)
+            log_error("Task moved to DLQ", task="send_sms", message_id=message_id, error=str(exc))
+```
+
+---
+
+## 6. Retry Policy
+
+Design a graduated retry policy that backs off exponentially and respects quiet hours.
+
+| Retry # | Delay | Strategy |
+|---------|-------|----------|
+| 1 | 60 sec | Immediate retry — likely transient |
+| 2 | 5 min | Short backoff |
+| 3 | 30 min | Medium backoff |
+| 4 (final) | — | Move to DLQ |
+
+- **Exponential backoff:** `delay = base * (2 ** attempt)` with jitter (±20%) to avoid thundering herd.
+- **Max retries:** 3 (4 total attempts). Configurable per task.
+- **Quiet hours awareness:** If the next retry would fall during quiet hours, defer to the end of the quiet window.
+- **Provider-specific:** For SMS provider 5xx errors, retry. For 4xx (invalid number, blocked), do NOT retry — mark as `failed` immediately.
+- **Idempotency:** All retried tasks must be safe to re-execute (idempotent). The `message_key` UNIQUE constraint prevents duplicate sends even if a task runs twice.
+
+---
+
+## 7. Observability Metrics
+
+Design metrics so the technician can see at a glance whether the scheduler is healthy. {% if "prometheus" in (monitoring or []) %}Expose a `/metrics` endpoint for Prometheus.{% endif %}
+
+### Scheduler Metrics
+
+- `scheduler_tasks_total{task,queue,status}` — Counter of tasks enqueued/completed/failed.
+- `scheduler_task_duration_seconds{task}` — Histogram of task execution time.
+- `scheduler_queue_depth{queue}` — Gauge of pending tasks per queue.
+- `scheduler_dlq_depth` — Gauge of dead-lettered tasks.
+- `scheduler_last_run_timestamp{task}` — Gauge (Unix timestamp) of last successful run per task.
+- `scheduler_reminders_generated_total{reminder_type}` — Counter of reminder candidates generated.
+- `scheduler_reminders_suppressed_total{reason}` — Counter of suppressed reminders (paid, opted out, quiet hours, dedup).
+- `sms_sent_total{provider,status}` — Counter of SMS sent.
+- `sms_cost_total{provider}` — Counter of cumulative SMS cost in {{ currency | default("KES") }}.
+{% if conn_offline_capable %}
+- `connectivity_status` — Gauge (1=online, 0=offline).
+- `backlog_depth` — Gauge of messages waiting in the backlog.
+{% endif %}
+
+### Health Endpoint
+
+`GET /health` must return:
+
+```json
+{
+  "status": "ok",
+  "scheduler": {
+    "beat_alive": true,
+    "last_heartbeat": "2026-06-19T06:00:12+03:00",
+    "queue_depths": {"reminders": 0, "sms_send": 3, "system": 0},
+    "dlq_depth": 0
+  },
+  "workers": {"active": 4, "busy": 1}
+}
+```
+
+---
+
+## Deliver
+
+Produce the following scheduler deliverables:
+
+1. **`app/worker/celery_app.py`** — Celery app instance with:
+   - Broker and result backend configuration
+   - `task_routes` mapping
+   - `beat_schedule` dictionary with all periodic jobs (times in {{ timezone | default("Africa/Nairobi") }})
+   - `CELERY_TIMEZONE`, `acks_late`, `worker_prefetch_multiplier`, `--max-tasks-per-child` settings
+
+2. **`app/workers/`** — Task modules:
+   - `reminders.py` — Daily reminder sweep task
+   - `sms.py` — Outbound send task (with retry + DLQ)
+   - `system.py` — Connectivity check, backlog flush, stuck-message reconciliation, heartbeat
+{% if needs_payments %}   - `payments.py` — Payment reconciliation loop{% endif %}
+{% if needs_campaigns %}   - `campaigns.py` — Campaign batch dispatch{% endif %}
+{% if needs_cost_tracking %}   - `reports.py` — Daily cost report{% endif %}
+
+3. **`app/workers/dlq.py`** — Dead-letter queue handler:
+   - `store_failed_task()` function
+   - `failed_tasks` table model
+   - Replay endpoint logic
+
+4. **`app/workers/retry.py`** — Retry policy utilities:
+   - `exponential_backoff()` with jitter
+   - Quiet-hours-aware retry scheduling
+   - Per-provider retry rules
+
+5. **`app/metrics.py`** — Metrics definitions:
+   - All counters, gauges, histograms listed above
+{% if "prometheus" in (monitoring or []) %}   - Prometheus `/metrics` endpoint{% endif %}
+   - Health endpoint payload builder
+
+6. **`deploy/worker.systemd`** {% if needs_redis %}and **`deploy/beat.systemd`**{% endif %} — systemd unit files for the worker{% if needs_redis %} and beat{% endif %} processes with `Restart=always`, `RestartSec=5`, and memory limits.
+
+7. **`tests/test_scheduler.py`** — Unit tests covering:
+   - Beat schedule correctness (all expected jobs present, correct crontab)
+   - Idempotent reminder generation (re-run produces no new rows)
+   - DLQ insertion after max retries
+   - Quiet-hours deferral logic

@@ -1,0 +1,111 @@
+# ==============================================================================
+# Question Bank: Business Logic Features
+# Determines which features the agent includes.
+# Answers feed into: ALL prompts — feature selection drives scope
+# ==============================================================================
+
+category: business_logic
+label: "Business Logic Features"
+description: "What should the agent do?"
+
+questions:
+
+  - id: features_reminders
+    text: "Which reminder types do you need?"
+    type: multi_choice
+    required: false
+    choices:
+      - value: due_14
+        label: "14-day upcoming reminder"
+        hint: "Sent 14 days before due date"
+      - value: due_3
+        label: "3-day reminder"
+        hint: "Sent 3 days before due date"
+      - value: due_today
+        label: "Day-of reminder"
+        hint: "Sent on the due date"
+      - value: late_notice
+        label: "Late payment notice"
+        hint: "Sent after due date — cadence configurable"
+      - value: appointment
+        label: "Appointment reminders"
+        hint: "For clinics, salons — booked appointments"
+      - value: medication
+        label: "Medication adherence reminders"
+        hint: "For clinics — daily/weekly medication reminders"
+      - value: custom_schedule
+        label: "Custom scheduled reminders"
+        hint: "Define your own schedule and trigger logic"
+    feeds_into: [reminder_engine, scheduler]
+
+  - id: features_campaigns
+    text: "Do you need a promotional campaign engine?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Send bulk promotional SMS to customer segments with frequency caps"
+    feeds_into: [architecture, business_logic]
+
+  - id: features_loyalty
+    text: "Do you need loyalty points tracking?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Track customer points, send points updates via SMS"
+    feeds_into: [data_model, business_logic]
+
+  - id: features_credit
+    text: "Do you need credit/layaway tracking?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Track customer balances, installment payments, due dates"
+    feeds_into: [data_model, business_logic]
+
+  - id: features_segmentation
+    text: "Do you need customer segmentation?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Group customers by tags, location, purchase history, last visit"
+    feeds_into: [data_model, business_logic]
+
+  - id: features_appointments
+    text: "Do you need appointment booking via SMS?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Customers can text BOOK to schedule an appointment"
+    feeds_into: [business_logic, inbound_workflow]
+
+  - id: features_callback
+    text: "Do you need a callback request workflow?"
+    type: boolean
+    required: false
+    default: true
+    hint: "Customers text CALL to request a staff callback"
+    feeds_into: [business_logic, inbound_workflow]
+
+  - id: features_hardship
+    text: "Do you need a financial hardship / credit terms extension workflow?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Customers text EXTENSION to request payment terms"
+    feeds_into: [business_logic, inbound_workflow]
+
+  - id: features_business_hours
+    text: "Should SMS respect business hours (no texts outside operating hours)?"
+    type: boolean
+    required: false
+    default: true
+    hint: "Messages scheduled outside business hours are deferred to next business day"
+    feeds_into: [scheduler, business_logic]
+
+  - id: features_quiet_hours
+    text: "Do you need configurable quiet hours (no SMS at night)?"
+    type: boolean
+    required: false
+    default: true
+    hint: "e.g., no SMS between 21:00 and 07:00"
+    feeds_into: [scheduler, business_logic]

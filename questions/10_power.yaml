@@ -1,0 +1,47 @@
+# ==============================================================================
+# Question Bank: Power Environment
+# Determines power resilience needs.
+# Answers feed into: deployment prompt, architecture, docker-compose
+# ==============================================================================
+
+category: power
+label: "Power Environment"
+description: "How reliable is electricity at the site?"
+
+questions:
+
+  - id: power_profile
+    text: "How would you describe the power situation at the deployment site?"
+    type: single_choice
+    required: true
+    choices:
+      - value: stable
+        label: "Stable grid power (rarely goes out)"
+        hint: "Standard setup — no special power resilience needed"
+      - value: occasional_outages
+        label: "Occasional outages (a few times per month)"
+        hint: "Need UPS + systemd Restart=always + WAL config"
+      - value: frequent_outages
+        label: "Frequent outages (multiple times per week)"
+        hint: "Need UPS + solar backup + aggressive crash recovery"
+      - value: solar_primary
+        label: "Solar primary (off-grid)"
+        hint: "Need solar charge controller + battery sizing + low-power config"
+    feeds_into: [deployment, architecture]
+
+  - id: has_ups
+    text: "Is there a UPS (uninterruptible power supply)?"
+    type: boolean
+    required: false
+    default: false
+    depends_on:
+      power_profile: [occasional_outages, frequent_outages]
+    feeds_into: [deployment]
+
+  - id: auto_recovery
+    text: "Should the system auto-recover after a power failure?"
+    type: boolean
+    required: true
+    default: true
+    hint: "systemd service with Restart=always, PostgreSQL WAL replay, reconciliation of stuck sends"
+    feeds_into: [deployment, architecture]

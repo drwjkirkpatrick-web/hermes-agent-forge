@@ -1,0 +1,488 @@
+{# 03_reminder_engine.prompt.j2
+   Reminder Rules Engine Prompt
+   
+   Generates a prompt asking for the reminder rules engine — rule evaluation
+   code, decision tables, edge-case handling, and unit tests.
+   
+   Variables used:
+     - domain_type, features_reminders, features_quiet_hours, features_business_hours
+     - timezone, currency, anti_dup_level, dedup_strategy, languages
+     - Derived: anti_dup_full, anti_dup_standard, anti_dup_basic
+#}
+You are a senior software engineer designing the **Reminder Rules Engine** for a {{ domain_type_label | default(domain_type) }} agent. This engine is the brain of the system — it decides *who* gets a reminder, *when*, and *what* the message says. It runs daily on a Raspberry Pi via Celery Beat and must be deterministic, idempotent, and bulletproof against duplicates.
+
+---
+
+## 1. Engine Overview
+
+The reminder engine executes on a schedule (typically daily at 06:00 {{ timezone | default("Africa/Nairobi") }}) and performs these steps:
+
+1. **Candidate Generation** — Query the database for entities (invoices, appointments, credit balances) that match reminder criteria
+2. **Suppression Check** — Filter out candidates that should NOT receive a reminder (already paid, opted out, recently sent)
+3. **Timing Evaluation** — Apply business hours and quiet hours rules to determine if the message should send now or be deferred
+4. **Message Key Generation** — Compute a deterministic dedup key for each candidate
+5. **Outbox Insert** — Transactionally insert the message into the outbox with `ON CONFLICT DO NOTHING`
+6. **Template Rendering** — Render the SMS body with the appropriate template and language
+
+---
+
+## 2. Reminder Types
+
+The following reminder types have been selected for this deployment:
+
+{% if features_reminders %}
+{% for reminder in features_reminders %}
+{% if reminder == "due_14" %}
+### 14-Day Upcoming Reminder (`due_14`)
+- **Trigger:** Invoice/appointment due date is 14 days away
+- **Purpose:** Early heads-up — gentle, non-urgent
+- **Cadence:** Sent once per entity (not repeated)
+- **Suppression:** If entity is already paid/resolved, skip
+{% elif reminder == "due_3" %}
+### 3-Day Reminder (`due_3`)
+- **Trigger:** Invoice/appointment due date is 3 days away
+- **Purpose:** Urgent but not yet overdue
+- **Cadence:** Sent once per entity
+- **Suppression:** If entity is already paid/resolved, skip
+{% elif reminder == "due_today" %}
+### Day-of Reminder (`due_today`)
+- **Trigger:** Invoice/appointment due date is today
+- **Purpose:** Final reminder on the due date
+- **Cadence:** Sent once per entity
+- **Suppression:** If entity is already paid/resolved, skip
+{% elif reminder == "late_notice" %}
+### Late Payment Notice (`late_notice`)
+- **Trigger:** Invoice is past due date and unpaid
+- **Purpose:** Overdue notification with increasing urgency
+- **Cadence:** Configurable — e.g., Day 1, Day 7, Day 14, Day 30 after due date
+- **Max attempts:** Configurable (default 4)
+- **Escalation:** Each subsequent late notice increases urgency tone
+- **Suppression:** If entity is paid, skip all future late notices
+{% elif reminder == "appointment" %}
+### Appointment Reminder (`appointment`)
+- **Trigger:** Appointment is scheduled for tomorrow / in 2 hours
+- **Purpose:** Reduce no-shows
+- **Cadence:** 
+  - 24-hour advance reminder (day before)
+  - 2-hour advance reminder (day of)
+- **Suppression:** If appointment is cancelled or rescheduled, skip
+{% elif reminder == "medication" %}
+### Medication Adherence Reminder (`medication`)
+- **Trigger:** Based on medication schedule frequency (daily, twice daily, weekly)
+- **Purpose:** Improve medication adherence
+- **Cadence:** Per the medication schedule
+- **Suppression:** If medication schedule is inactive or end date has passed, skip
+{% elif reminder == "custom_schedule" %}
+### Custom Scheduled Reminders (`custom_schedule`)
+- **Trigger:** Custom-defined schedule and trigger logic
+- **Purpose:** Domain-specific reminders beyond the standard types
+- **Configuration:** Stored in database, editable via admin API
+{% endif %}
+{% endfor %}
+{% else %}
+### Default Reminders
+No specific reminder types were selected. Design the engine to support:
+- `due_14` — 14-day upcoming reminder
+- `due_3` — 3-day reminder
+- `due_today` — Day-of reminder
+- `late_notice` — Late payment notice (configurable cadence)
+
+The engine should be extensible — new reminder types can be added via configuration.
+{% endif %}
+
+---
+
+## 3. Timing Rules
+
+### Timezone
+- **Deployment timezone:** {{ timezone | default("Africa/Nairobi") }}
+- All date/time comparisons must be timezone-aware
+- The engine runs in the deployment timezone, NOT UTC
+- Store all timestamps as `TIMESTAMPTZ` in the database
+
+{% if needs_business_hours %}
+### Business Hours
+Business hours awareness is **enabled**. Messages scheduled outside business hours must be deferred to the next business day.
+
+Design the business hours configuration as:
+```python
+business_hours = {
+    "monday":    {"open": "08:00", "close": "17:00"},
+    "tuesday":   {"open": "08:00", "close": "17:00"},
+    "wednesday": {"open": "08:00", "close": "17:00"},
+    "thursday":  {"open": "08:00", "close": "17:00"},
+    "friday":    {"open": "08:00", "close": "17:00"},
+    "saturday":  {"open": "09:00", "close": "13:00"},
+    "sunday":    None,  # Closed
+}
+```
+
+Rules:
+- If a message is scheduled to send outside business hours, defer `scheduled_at` to the next business day at opening time
+- Holiday calendar support (dates when the business is closed despite being a weekday)
+- Business hours are per-tenant (if multi-tenant)
+{% else %}
+### Business Hours
+Business hours awareness is **disabled**. Messages can be sent at any time (subject to quiet hours if enabled).
+{% endif %}
+
+{% if needs_quiet_hours %}
+### Quiet Hours
+Quiet hours are **enabled**. No SMS should be sent during the quiet hours window.
+
+- **Quiet hours window:** {{ features_quiet_hours | default("21:00–07:00") }}
+- Messages generated during quiet hours are queued with `scheduled_at` set to the end of the quiet window
+- Quiet hours are evaluated in the deployment timezone ({{ timezone | default("Africa/Nairobi") }})
+- Quiet hours take precedence over business hours — even during business hours, if the quiet window overlaps, quiet hours win
+- Per-tenant quiet hours configuration (if multi-tenant)
+
+Logic:
+```python
+def apply_quiet_hours(scheduled_at: datetime, quiet_start: time, quiet_end: time) -> datetime:
+    """If scheduled_at falls within quiet hours, defer to quiet_end."""
+    current_time = scheduled_at.time()
+    if quiet_start < quiet_end:
+        # Normal window (e.g., 21:00–07:00 doesn't apply if 12:00–14:00)
+        if quiet_start <= current_time < quiet_end:
+            return next_opening(scheduled_at, quiet_end)
+    else:
+        # Overnight window (e.g., 21:00–07:00)
+        if current_time >= quiet_start or current_time < quiet_end:
+            return next_opening(scheduled_at, quiet_end)
+    return scheduled_at
+```
+{% else %}
+### Quiet Hours
+Quiet hours are **disabled**. No time-based message suppression needed.
+{% endif %}
+
+---
+
+## 4. Anti-Duplicate Integration
+
+The reminder engine must integrate with the anti-duplicate system to prevent duplicate messages.
+
+{% if anti_dup_full %}
+### Full 12-Layer Integration
+The engine must implement these dedup layers:
+1. **Deterministic message key** — computed before any DB insert
+2. **UNIQUE constraint** — `message_key` column in `outbound_messages`
+3. **`ON CONFLICT DO NOTHING`** — silent ignore on duplicate insert
+4. **Transactional outbox** — candidate decision + outbox insert in one transaction
+5. **Business logic suppression** — skip candidates for paid/resolved entities
+
+Message key generation strategy: **{{ dedup_strategy | default("composite_hash") }}**
+
+{% if dedup_strategy == "composite_hash" %}
+```python
+import hashlib
+
+def generate_message_key(entity_type: str, entity_id: int, reminder_type: str, 
+                         due_date: date, tenant_id: int = None) -> str:
+    """Generate a deterministic dedup key using composite hash."""
+    raw = f"{entity_type}:{entity_id}:{reminder_type}:{due_date}"
+    if tenant_id:
+        raw = f"{tenant_id}:{raw}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+```
+{% elif dedup_strategy == "uuid" %}
+```python
+import uuid
+
+NAMESPACE = uuid.UUID("00000000-0000-0000-0000-000000000000")  # Replace with org namespace
+
+def generate_message_key(entity_type: str, entity_id: int, reminder_type: str,
+                         due_date: date, tenant_id: int = None) -> str:
+    """Generate a deterministic UUID5 key."""
+    raw = f"{entity_type}:{entity_id}:{reminder_type}:{due_date}"
+    if tenant_id:
+        raw = f"{tenant_id}:{raw}"
+    return str(uuid.uuid5(NAMESPACE, raw))
+```
+{% elif dedup_strategy == "natural_key" %}
+```python
+def generate_message_key(entity_type: str, entity_id: int, reminder_type: str,
+                         due_date: date, tenant_id: int = None) -> str:
+    """Generate a human-readable natural key."""
+    parts = [entity_type, str(entity_id), reminder_type, due_date.isoformat()]
+    if tenant_id:
+        parts.insert(0, str(tenant_id))
+    return ":".join(parts)
+```
+{% endif %}
+{% elif anti_dup_standard %}
+### Standard 6-Layer Integration
+- Deterministic message key ({{ dedup_strategy | default("composite_hash") }})
+- UNIQUE constraint on message_key
+- `ON CONFLICT DO NOTHING`
+- Transactional outbox insert
+- Business logic suppression
+{% elif anti_dup_basic %}
+### Basic 3-Layer Integration
+- Deterministic message key
+- UNIQUE constraint
+- Status check before send
+{% else %}
+### No Formal Anti-Duplicate
+- Basic application-level check (has this reminder been sent today?)
+{% endif %}
+
+### Suppression Rules
+The engine must check these suppression conditions before generating any candidate:
+
+1. **Entity resolved** — If the invoice is paid / appointment is cancelled, skip ALL reminders
+2. **Customer opted out** — If `sms_opt_in = FALSE`, skip all messages
+3. **Already sent today** — If a message with the same key exists in the outbox, skip
+4. **Max attempts reached** — For late notices, if max retry count is reached, skip
+5. **Frequency cap** — If customer has received N messages in the last 24 hours, defer
+
+---
+
+## 5. Rule Evaluation Design
+
+Design the rule engine as a **decision table** — a declarative specification of when each reminder type fires:
+
+```
+┌──────────────┬─────────────┬──────────────┬──────────────┬──────────────┐
+│ Reminder Type│ Trigger     │ Condition    │ Suppress If  │ Template     │
+├──────────────┼─────────────┼──────────────┼──────────────┼──────────────┤
+│ due_14       │ due_date -  │ status=unpaid│ paid, opted  │ reminder_due │
+│              │ 14 days     │              │ out, already │ _14         │
+│              │ = today     │              │ sent         │              │
+├──────────────┼─────────────┼──────────────┼──────────────┼──────────────┤
+│ due_3        │ due_date -  │ status=unpaid│ paid, opted  │ reminder_due│
+│              │ 3 days      │              │ out, already │ _3          │
+│              │ = today     │              │ sent         │              │
+├──────────────┼─────────────┼──────────────┼──────────────┼──────────────┤
+│ due_today    │ due_date    │ status=unpaid│ paid, opted  │ reminder_due│
+│              │ = today     │              │ out, already │ _today      │
+│              │             │              │ sent         │              │
+├──────────────┼─────────────┼──────────────┼──────────────┼──────────────┤
+│ late_notice  │ due_date <  │ status=unpaid│ paid, opted  │ late_notice │
+│              │ today       │              │ out, max     │              │
+│              │             │              │ attempts     │              │
+└──────────────┴─────────────┴──────────────┴──────────────┴──────────────┘
+```
+
+### Rule Evaluation Code Structure
+
+```python
+@dataclass
+class ReminderCandidate:
+    """A potential reminder before suppression checks."""
+    entity_type: str       # invoice, appointment, credit_account
+    entity_id: int
+    customer_id: int
+    phone_number: str
+    reminder_type: str     # due_14, due_3, due_today, late_notice
+    due_date: date
+    amount: Decimal | None
+    customer_name: str
+    preferred_language: str
+    metadata: dict
+
+@dataclass
+class ReminderDecision:
+    """The final decision for a candidate."""
+    candidate: ReminderCandidate
+    should_send: bool
+    scheduled_at: datetime
+    message_key: str
+    template_id: str
+    template_variables: dict
+    suppress_reason: str | None = None
+```
+
+### Evaluation Pipeline
+
+```python
+class ReminderEngine:
+    def run(self, run_date: date, tenant_id: int | None = None) -> list[ReminderDecision]:
+        """Execute the full reminder pipeline for a given date."""
+        candidates = self._generate_candidates(run_date, tenant_id)
+        decisions = []
+        for candidate in candidates:
+            decision = self._evaluate(candidate)
+            if decision.should_send:
+                self._insert_outbox(decision)
+            decisions.append(decision)
+        return decisions
+    
+    def _generate_candidates(self, run_date: date, tenant_id: int | None) -> list[ReminderCandidate]:
+        """Query database for entities matching reminder criteria."""
+        ...
+    
+    def _evaluate(self, candidate: ReminderCandidate) -> ReminderDecision:
+        """Apply suppression rules and timing logic."""
+        # 1. Check if entity is resolved (paid, cancelled)
+        # 2. Check if customer opted out
+        # 3. Check if already sent (message_key exists)
+        # 4. Check frequency cap
+        # 5. Apply quiet hours
+        # 6. Apply business hours
+        # 7. Generate message key
+        # 8. Select template and language
+        ...
+    
+    def _insert_outbox(self, decision: ReminderDecision) -> None:
+        """Transactionally insert into outbound_messages."""
+        ...
+```
+
+---
+
+## 6. Multi-Language Support
+
+Templates must be rendered in the customer's preferred language.
+
+- **Supported languages:** {{ languages | join(", ") }}
+- **Language labels:** {{ languages_labels | join(", ") }}
+- **Default language:** {{ languages[0] if languages else "en" }}
+
+The engine must:
+1. Read `preferred_language` from the customer record
+2. Select the template variant for that language
+3. Fall back to the default language if the preferred language is not available
+4. Render template variables (name, amount, due date, etc.) in the selected language
+
+### Currency Formatting
+- **Currency:** {{ currency | default("KES") }}
+- Format amounts with proper thousands separators and currency symbol
+- Example: `KES 5,000` or `5,000 KES` depending on locale
+
+---
+
+## 7. Edge Cases to Handle
+
+Design the engine to handle these edge cases:
+
+### 7.1 Scheduler Re-run
+- **Scenario:** The daily scheduler runs twice (manual trigger, Beat restart)
+- **Expected:** Zero duplicate messages — `ON CONFLICT DO NOTHING` handles this
+- **Test:** Run engine twice for the same date, verify no new outbox entries
+
+### 7.2 Payment Received During Run
+- **Scenario:** Customer pays while the engine is mid-run
+- **Expected:** The payment is detected (suppression rule) and no reminder is generated
+- **Test:** Insert payment, then run engine, verify no reminder for paid invoice
+
+### 7.3 Customer Texts STOP During Run
+- **Scenario:** Customer opts out while reminders are being generated
+- **Expected:** If the opt-out is processed before the outbox insert, the message is suppressed. If already in the outbox, the worker checks opt-in status before sending.
+- **Test:** Toggle opt_in during run, verify correct behavior
+
+### 7.4 Timezone Boundary
+- **Scenario:** Engine runs at 23:55 {{ timezone | default("Africa/Nairobi") }} — is it today or tomorrow?
+- **Expected:** The engine uses the `run_date` parameter, not `NOW()`, for all date comparisons
+- **Test:** Run engine with explicit date parameter at different times
+
+### 7.5 Quiet Hours Overflow
+- **Scenario:** A reminder is generated at 20:59, quiet hours start at 21:00
+- **Expected:** The message is deferred to 07:00 the next day
+- **Test:** Generate a candidate near quiet hours boundary, verify deferral
+
+### 7.6 Business Hours + Quiet Hours Conflict
+- **Scenario:** Business hours are 08:00–17:00, quiet hours are 16:00–08:00
+- **Expected:** Quiet hours win — message deferred to 08:00
+- **Test:** Configure overlapping windows, verify quiet hours take precedence
+
+### 7.7 Multi-Day Late Notice Cadence
+- **Scenario:** Late notice cadence is Day 1, Day 7, Day 14 — but the engine only runs on weekdays
+- **Expected:** The engine tracks which late notices have been sent and computes the next one
+- **Test:** Run engine on non-consecutive days, verify correct cadence
+
+### 7.8 Null or Missing Data
+- **Scenario:** Customer has no phone number, or invoice has no guardian
+- **Expected:** Candidate is skipped with a log warning
+- **Test:** Insert records with null fields, verify graceful handling
+
+### 7.9 Currency Formatting
+- **Scenario:** Amount is 0 or negative (credit balance)
+- **Expected:** Zero amounts skip reminders. Negative amounts (customer is owed) trigger a different message.
+- **Test:** Verify handling of zero and negative amounts
+
+---
+
+## 8. Celery Beat Schedule
+
+Design the Celery Beat schedule for the reminder engine:
+
+```python
+# scheduler/celery_beat.py
+beat_schedule = {
+    'daily-reminder-engine': {
+        'task': 'workers.reminder_engine.run_daily_reminders',
+        'schedule': crontab(hour=6, minute=0),  # 06:00 {{ timezone | default("Africa/Nairobi") }}
+    },
+    'late-notice-check': {
+        'task': 'workers.reminder_engine.run_late_notices',
+        'schedule': crontab(hour=9, minute=0),  # 09:00 — after quiet hours end
+    },
+{% if needs_business_hours %}
+    'business-hours-deferred-flush': {
+        'task': 'workers.reminder_engine.flush_deferred_messages',
+        'schedule': crontab(hour=8, minute=1),  # Flush messages deferred from overnight
+    },
+{% endif %}
+    'reconciliation-loop': {
+        'task': 'workers.reconciliation.check_unknown_deliveries',
+        'schedule': crontab(minute='*/5'),  # Every 5 minutes
+    },
+}
+```
+
+---
+
+## Deliver
+
+Produce the following reminder engine deliverables:
+
+1. **Reminder Engine Module** (`domain/reminder_engine.py`):
+   - `ReminderEngine` class with `run()` method
+   - `ReminderCandidate` and `ReminderDecision` dataclasses
+   - Candidate generation queries for each reminder type
+   - Suppression rule evaluation
+   - Timing logic (quiet hours, business hours)
+   - Message key generation
+   - Transactional outbox insertion
+
+2. **Decision Table** (`design/reminder-decision-table.md`):
+   - Complete decision table for all reminder types
+   - Trigger conditions
+   - Suppression conditions
+   - Template selection logic
+   - Timing rules
+
+3. **Celery Tasks** (`workers/reminder_engine.py`):
+   - `run_daily_reminders` task
+   - `run_late_notices` task
+   {% if needs_business_hours %}- `flush_deferred_messages` task{% endif %}
+   - Proper error handling and logging
+   - Idempotent execution (safe to re-run)
+
+4. **Configuration** (`domain/reminder_config.py`):
+   - Reminder type definitions
+   - Default timing and cadence
+   - Business hours configuration
+   - Quiet hours configuration
+   - Max retry counts
+
+5. **Unit Tests** (`tests/test_reminder_engine.py`):
+   - Test each reminder type trigger
+   - Test each suppression rule
+   - Test quiet hours deferral
+   {% if needs_business_hours %}- Test business hours deferral{% endif %}
+   - Test scheduler re-run (no duplicates)
+   - Test payment during run
+   - Test opt-out during run
+   - Test timezone boundary
+   - Test edge cases (null data, zero amounts)
+   - Test multi-language template selection
+
+6. **Integration Tests** (`tests/integration/test_reminder_flow.py`):
+   - Full pipeline: create invoices → run engine → verify outbox
+   - Re-run engine → verify no duplicates
+   - Pay invoice → run engine → verify suppression
+   - Late notice cadence over multiple days
+
+Produce production-ready code with full type annotations, docstrings, and logging. Every suppression decision should be logged with a reason for auditability.

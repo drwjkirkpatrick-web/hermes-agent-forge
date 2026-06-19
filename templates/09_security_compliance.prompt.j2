@@ -1,0 +1,339 @@
+{# 09_security_compliance.prompt.j2
+   Security, Privacy, and Compliance Prompt
+
+   Generates a prompt asking the coding agent to produce a threat model,
+   secure-coding checklist, and compliance controls. Framework-specific
+   sections (Kenya DPA, GDPR, FERPA, HIPAA, NDPR, POPIA, CCPA) are
+   included conditionally based on the compliance_framework answer.
+
+   Variables used:
+     - compliance_framework (list), needs_audit_trail, needs_pii_masking,
+       data_retention_days, multi_tenant, needs_payments
+     - organization_name, domain_type, hardware_platform, timezone
+     - Derived: compliance_label
+#}
+You are a senior security engineer and compliance officer designing the **Security, Privacy, and Compliance Layer** for a {{ domain_type_label | default(domain_type) }} agent serving {{ organization_name | default("the organization") }}. This system runs on a {{ hardware_platform }} at the edge, handles {{ "sensitive personal and financial data" if needs_payments else "personal data" }}, and must meet the regulatory obligations selected below. Security failures here mean real privacy harm and legal liability — not just bugs.
+
+---
+
+## 1. Compliance Context
+
+- **Applicable frameworks:** {{ compliance_label | default("Basic") }}
+- **Audit trail required:** {{ "Yes — immutable, append-only" if needs_audit_trail else "No (not selected)" }}
+- **PII masking in logs/admin:** {{ "Yes — phone numbers and names masked" if needs_pii_masking else "No (full PII visible)" }}
+- **Data retention period:** {{ data_retention_days | default("180") }} days
+- **Multi-tenant:** {{ "Yes — tenant isolation required" if multi_tenant else "No — single tenant" }}
+- **Payments involved:** {{ "Yes — payment data security required" if needs_payments else "No" }}
+
+### Threat Surface
+
+The system is exposed via:
+- **Inbound webhooks** from SMS providers{% if needs_payments %} and payment providers{% endif %} (publicly accessible HTTPS endpoints)
+- **Admin REST API** (dashboard, CSV import, configuration)
+- **Outbound API calls** to SMS{% if needs_payments %}, payment{% endif %} providers
+- **Local database** containing customer PII{% if needs_payments %} and payment records{% endif %}
+- **Docker containers** running on edge hardware with physical access risk
+
+---
+
+## 2. Threat Model
+
+Produce a STRIDE-based threat model covering the following. For each threat, specify: asset, threat, risk (H/M/L), and mitigation.
+
+### Spoofing
+- **Webhook spoofing:** An attacker sends a fake SMS/payment webhook to credit a payment or trigger a false receipt. **Mitigation:** HMAC signature verification on every webhook; reject unauthenticated requests with 401.
+- **Admin API spoofing:** Unauthorized access to admin endpoints. **Mitigation:** Bearer token (or basic auth) on all `/api/*` routes; rate limiting.
+
+### Tampering
+- **Payment record tampering:** An attacker modifies a payment record to show a paid invoice as unpaid (or vice versa). **Mitigation:** Immutable payment records after reconciliation; audit log entry on every payment state change.
+- **Outbox tampering:** Modifying message status to force a resend. **Mitigation:** State machine with immutable terminal states; `FOR UPDATE SKIP LOCKED` claiming.
+
+### Repudiation
+- **"I never received the SMS" disputes.** **Mitigation:** Store provider message ID, delivery receipt timestamp, and delivery status in the outbox; audit log entry on send.
+{% if needs_payments %}
+- **"I never made this payment" disputes.** **Mitigation:** Store raw provider webhook payload (JSON) alongside the reconciled payment record; retain for {{ data_retention_days | default("180") }} days.
+{% endif %}
+
+### Information Disclosure
+- **PII in logs:** Phone numbers, names, payment amounts leaked via structured logs. **Mitigation:**
+{% if needs_pii_masking %}
+  - Mask phone numbers in logs: `0712***456`
+  - Mask names in logs: `J*** D***`
+  - Mask payment amounts in non-financial logs
+  - Full PII visible only to authorized roles (admin token required)
+{% else %}
+  - PII masking is NOT enabled — document this as a risk and recommend enabling it.
+{% endif %}
+- **Database breach:** Physical theft of the Pi or SD card exposes the database. **Mitigation:** Disk encryption (LUKS) for data volumes; database connection requires password; no default credentials.
+- **Secrets in source control:** API keys, OAuth secrets committed to Git. **Mitigation:** All secrets in `.env` (gitignored); `.env.example` contains placeholders only.
+
+### Denial of Service
+- **Webhook flood:** Attacker floods the webhook endpoint to exhaust workers. **Mitigation:** Rate limiting per IP; webhook signature check before any DB write; 200 OK returned within 3 seconds (async processing via Celery).
+- **SMS bombing:** Attacker triggers mass SMS sends via compromised admin token. **Mitigation:** Daily SMS budget cap; per-tenant send limit; admin API rate limiting.
+
+### Elevation of Privilege
+- **Admin token compromise:** Token leaked, granting full access. **Mitigation:** Rotate tokens; scope tokens if multi-tenant; log all admin actions to audit trail.
+{% if multi_tenant %}
+- **Cross-tenant access:** A user in tenant A accesses tenant B's data. **Mitigation:** Enforce `tenant_id` filtering on every query; reject queries missing tenant context; test with cross-tenant access attempts.
+{% endif %}
+
+---
+
+## 3. Secure Coding Checklist
+
+Deliver a `docs/SECURE_CODING_CHECKLIST.md` with the following items (each a checkbox the developer verifies):
+
+### Input Validation
+- [ ] All webhook payloads validated against expected schema (Pydantic models)
+- [ ] Phone numbers normalized (E.164) before storage
+- [ ] Amounts parsed as `Decimal`, never `float`
+- [ ] SQL queries use parameterized statements (SQLAlchemy ORM or `text()` with bind params) — no string concatenation
+- [ ] File uploads (CSV import) validated for type and size
+
+### Authentication & Authorization
+- [ ] All `/api/*` routes require bearer token
+- [ ] Webhook endpoints require signature verification (HMAC) or shared secret
+- [ ] Admin token stored in `.env`, never in code
+- [ ] {% if multi_tenant %}Every query includes `tenant_id` filter; tenant resolved from API key{% else %}Single-tenant — no tenant isolation needed{% endif %}
+
+### Secrets Management
+- [ ] `.env` is in `.gitignore`
+- [ ] `.env.example` contains placeholders, not real values
+- [ ] Docker secrets or environment variables for all credentials
+- [ ] No API keys in log statements
+
+### Data Protection
+{% if needs_pii_masking %}
+- [ ] Phone numbers masked in all log output (`mask_phone()` utility)
+- [ ] Names masked in admin views unless full-access role
+- [ ] Payment amounts masked in non-financial log lines
+{% endif %}
+- [ ] Database connection over TLS if remote
+- [ ] HTTPS enforced on all public endpoints (reverse proxy or Caddy)
+- [ ] Raw webhook payloads stored for audit but access-controlled
+
+### Dependency Security
+- [ ] `pip-audit` or `safety` run in CI to flag vulnerable dependencies
+- [ ] Dependencies pinned in `pyproject.toml` (exact versions)
+- [ ] No `eval()` or `exec()` on untrusted input
+- [ ] Jinja2 templates use `autoescape=True` (no SSTI)
+
+---
+
+## 4. Compliance Controls
+
+{% set frameworks = compliance_framework or [] %}
+
+{% if "kenya_dpa" in frameworks %}
+### Kenya Data Protection Act (2019)
+
+- **Lawful basis:** Process personal data only with consent or legitimate interest. Record the basis for each processing activity in a data processing register.
+- **Consent:** Customers must opt in to SMS communication. The `STOP` keyword must immediately opt them out. Store consent timestamp and source.
+- **Data minimization:** Collect only necessary data. Do not store national ID numbers unless required for payments.
+- **Retention:** Retain opted-out customer data for {{ data_retention_days | default("180") }} days, then purge (or anonymize). Hard-delete on explicit request.
+- **Data subject rights:** Support access, rectification, and erasure requests. Provide an admin API endpoint `POST /api/customers/{id}/data-export` that returns all stored data as JSON.
+- **Breach notification:** Notify the Office of the Data Protection Commissioner within 72 hours of a breach. Document the breach response runbook.
+- **DPO:** Designate a Data Protection Officer (or document that the org is below the threshold requiring one).
+{% endif %}
+
+{% if "gdpr" in frameworks %}
+### GDPR (EU)
+
+- **Lawful basis:** Consent, contract, or legitimate interest. Record basis per processing activity.
+- **Right to access:** `POST /api/customers/{id}/data-export` returns all personal data within 30 days.
+- **Right to erasure ("right to be forgotten"):** `DELETE /api/customers/{id}` hard-deletes or anonymizes personal data. Retain only what's legally required (e.g., financial records for 7 years).
+- **Data processing register:** Maintain a register of all processing activities in `docs/DATA_PROCESSING_REGISTER.md`.
+- **Breach notification:** Notify the supervisory authority within 72 hours; notify data subjects without undue delay if high risk.
+- **DPA with processors:** Ensure contracts with SMS/payment providers include Data Processing Agreements.
+- **Cross-border transfer:** If data leaves the EU, ensure adequate safeguards (SCCs, adequacy decisions).
+{% endif %}
+
+{% if "ferpa" in frameworks %}
+### FERPA (US Student Records)
+
+- **Directory information vs. education records:** Classify which fields are directory information (name, phone) vs. education records (grades, attendance). Education records require written consent to disclose.
+- **Consent:** Obtain written consent before disclosing education records to third parties. Store consent in the database.
+- **Right to inspect:** Parents/eligible students can inspect education records within 45 days. Provide an export endpoint.
+- **Retention:** Retain education records per institutional policy (commonly until no longer needed). Do not destroy records under an active request.
+- **Access controls:** Role-based access — only authorized staff can view education records. Log every access in the audit trail.
+{% endif %}
+
+{% if "hipaa" in frameworks %}
+### HIPAA (US Health Data)
+
+- **PHI classification:** All phone numbers, appointment details, medication data, and health-related message content is Protected Health Information (PHI).
+- **Encryption at rest:** Database and backups must be encrypted (LUKS, pgcrypto for sensitive columns).
+- **Encryption in transit:** TLS 1.2+ on all API endpoints and database connections.
+- **Access controls:** Role-based access; minimum necessary standard; unique user identification.
+- **Audit controls:** Log all access to PHI (who, what, when). Audit trail must be tamper-resistant.
+- **BAA:** A Business Associate Agreement must be in place with any cloud provider (SMS gateway, hosting). Document BAAs in `docs/BAA_REGISTER.md`.
+- **Breach notification:** Notify affected individuals within 60 days; HHS within 60 days (500+ individuals: media notification).
+- **Risk assessment:** Deliver a `docs/HIPAA_RISK_ASSESSMENT.md` covering administrative, physical, and technical safeguards.
+{% endif %}
+
+{% if "ccpa" in frameworks %}
+### CCPA (California)
+
+- **Right to know:** Consumers can request disclosure of personal information collected, sold, or shared. Provide a `POST /api/customers/{id}/data-export` endpoint.
+- **Right to delete:** Consumers can request deletion of personal information. Provide `DELETE /api/customers/{id}`.
+- **Right to opt-out:** Consumers can opt out of the "sale" of personal information. If data is not sold, post a "Do Not Sell My Personal Information" link that explains this.
+- **Non-discrimination:** Do not discriminate against consumers who exercise rights (no service degradation).
+- **Notice at collection:** Provide a privacy notice at the point of data collection describing categories of data collected and purposes.
+{% endif %}
+
+{% if "ndpr" in frameworks %}
+### NDPR (Nigeria Data Protection Regulation)
+
+- **Lawful basis:** Consent or legitimate interest. Record basis per processing activity.
+- **Data minimization:** Collect only data adequate, relevant, and limited to the purpose.
+- **Retention:** Retain only as long as necessary for the purpose. Implement the {{ data_retention_days | default("180") }}-day retention policy.
+- **Rights of data subjects:** Access, rectification, deletion, objection. Provide API endpoints for each.
+- **Data breach:** Notify the Nigerian Data Protection Bureau within 72 hours.
+- **DPO:** Designate a Data Protection Officer if processing is large-scale or sensitive.
+- **Cross-border transfer:** Ensure adequate protection for data transferred outside Nigeria.
+{% endif %}
+
+{% if "popi" in frameworks %}
+### POPIA (South Africa — Protection of Personal Information Act)
+
+- **Lawful processing:** Process personal information only with consent or as permitted by law.
+- **Purpose specification:** Personal information collected only for a specific, explicitly defined purpose. Document the purpose in `docs/PROCESSING_PURPOSES.md`.
+- **Retention:** Retain only as long as necessary. Implement the {{ data_retention_days | default("180") }}-day retention policy; hard-delete or anonymize thereafter.
+- **Security safeguards:** Reasonable technical and organizational measures to secure personal information (encryption, access control, audit logs).
+- **Data subject rights:** Access, correction, deletion, objection. Provide API endpoints.
+- **Breach notification:** Notify the Information Regulator and affected parties as soon as reasonably possible.
+- **Information officer:** Designate an Information Officer; publish contact details.
+{% endif %}
+
+{% if not frameworks or "none" in frameworks %}
+### Basic Compliance (No Specific Framework)
+
+- **Opt-out:** Honor `STOP` / `UNSUBSCRIBE` keywords immediately. Store opt-out timestamp.
+- **Consent:** Record when and how consent was obtained for SMS communication.
+- **Retention:** Apply the {{ data_retention_days | default("180") }}-day retention policy to opted-out customer data.
+- **Minimal logging:** Avoid logging unnecessary personal data.
+{% endif %}
+
+---
+
+## 5. Audit Trail
+
+{% if needs_audit_trail %}
+Design an immutable, append-only audit log capturing every significant action:
+
+### Audit Events
+- `sms_sent` — Outbound SMS sent (message_id, recipient, template, cost)
+- `sms_received` — Inbound SMS received (sender, keyword, body_hash)
+- `payment_processed` — Payment reconciled (payment_id, amount, customer_id)
+- `reminder_suppressed` — Reminder suppressed (entity_id, reason)
+- `config_changed` — Configuration modified (key, old_value, new_value, by)
+- `admin_action` — Admin API call (endpoint, method, by, ip)
+- `dlq_inserted` — Task moved to dead-letter queue (task_id, error)
+{% if multi_tenant %}
+- `tenant_access` — Cross-tenant access attempt blocked (tenant_a, tenant_b, resource)
+{% endif %}
+
+### Schema
+
+```python
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+    id = Column(BigInteger, primary_key=True)
+    event_type = Column(String(50), nullable=False, index=True)
+    entity_type = Column(String(50), nullable=True)
+    entity_id = Column(String(100), nullable=True)
+    actor = Column(String(100), nullable=True)  # "system", "admin", "webhook"
+    actor_ip = Column(String(45), nullable=True)
+    details = Column(JSONB, nullable=True)  # Structured event details
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    # No update/delete endpoints — INSERT only
+```
+
+### Immutability
+- No `UPDATE` or `DELETE` on the `audit_log` table (enforce via database role permissions).
+- Partition by month for query performance on high-volume deployments.
+- Retain for {{ data_retention_days | default("180") }} days; older partitions archived to compressed files.
+{% else %}
+Audit trail is not required. Document the risk and recommend enabling it for any deployment handling customer data.
+{% endif %}
+
+---
+
+## 6. Data Retention Implementation
+
+Design the retention enforcement job:
+
+- **Schedule:** Daily at 00:10 {{ timezone | default("Africa/Nairobi") }} (after audit rotation).
+- **Policy:** Customers who opted out more than {{ data_retention_days | default("180") }} days ago are anonymized (PII fields nulled, phone number hashed for dedup).
+- **Financial records:** If payments are involved, retain financial records for 7 years (or per local law) even if the customer is anonymized.
+- **Hard delete:** Provide an admin endpoint `DELETE /api/customers/{id}?confirm=true` for explicit erasure requests.
+- **Log:** Every anonymization and hard-delete is recorded in the audit trail.
+
+---
+
+## 7. Payment Security
+
+{% if needs_payments %}
+- **No card storage:** Never store full card numbers, CVVs, or PINs. Rely on provider tokens.
+- **Webhook verification:** Every payment webhook must be signature-verified before processing.
+- **Idempotency:** Payment processing is idempotent (UNIQUE constraint on `provider_reference`).
+- **Amount integrity:** Parse amounts as `Decimal`; never `float`. Verify the amount matches the expected invoice amount (within tolerance).
+- **Reconciliation:** A background job reconciles `unknown_delivery` payments by polling the provider API.
+- **Audit:** Every payment state change (`received → matched → reconciled`) is logged in the audit trail with the raw webhook payload.
+{% else %}
+Payments are not in scope for this deployment.
+{% endif %}
+
+---
+
+## Deliver
+
+Produce the following security deliverables:
+
+1. **`docs/THREAT_MODEL.md`** — STRIDE threat model with all threats listed in Section 2, including risk ratings and mitigations.
+
+2. **`docs/SECURE_CODING_CHECKLIST.md`** — The full checklist from Section 3, formatted as checkboxes.
+
+{% if "hipaa" in frameworks %}
+3. **`docs/HIPAA_RISK_ASSESSMENT.md`** — Administrative, physical, and technical safeguards.
+4. **`docs/BAA_REGISTER.md`** — Register of Business Associate Agreements.
+{% endif %}
+
+{% if "gdpr" in frameworks or "ndpr" in frameworks or "popi" in frameworks %}
+5. **`docs/DATA_PROCESSING_REGISTER.md`** — Register of all processing activities with lawful basis.
+{% endif %}
+
+{% if "popi" in frameworks %}
+6. **`docs/PROCESSING_PURPOSES.md`** — Defined purposes for personal information processing.
+{% endif %}
+
+7. **`app/security/audit.py`** — Audit logging module:
+   - `log_event()` function
+   - `AuditLog` model
+   - INSERT-only enforcement
+
+8. **`app/security/masking.py`** — PII masking utilities:
+{% if needs_pii_masking %}
+   - `mask_phone(phone) -> str` (e.g., `0712***456`)
+   - `mask_name(name) -> str` (e.g., `J*** D***`)
+   - `mask_amount(amount) -> str` for non-financial logs
+{% else %}
+   - Document that masking is disabled and provide the utilities for future enablement.
+{% endif %}
+
+9. **`app/security/webhooks.py`** — Webhook signature verification:
+   - HMAC verification for SMS provider webhooks
+{% if needs_payments %}   - Signature/token verification for payment provider webhooks{% endif %}
+
+10. **`app/workers/retention.py`** — Data retention enforcement job:
+    - Daily anonymization of opted-out customers older than {{ data_retention_days | default("180") }} days
+    - Financial record retention (7 years if payments)
+    - Audit log entries for all deletions
+
+11. **`tests/test_security.py`** — Security tests:
+    - Webhook rejection without valid signature
+    - PII masking in logs
+    - Audit log immutability (no UPDATE/DELETE)
+    - SQL injection resistance (parameterized queries)
+    {% if multi_tenant %}- Cross-tenant access blocked{% endif %}
+    {% if needs_payments %}- Duplicate payment rejection (idempotency){% endif %}

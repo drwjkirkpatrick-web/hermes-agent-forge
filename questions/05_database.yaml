@@ -1,0 +1,84 @@
+# ==============================================================================
+# Question Bank: Database
+# Determines database engine, location, and backup strategy.
+# Answers feed into: architecture prompt, data model prompt, docker-compose
+# ==============================================================================
+
+category: database
+label: "Database"
+description: "Where and how will data be stored?"
+
+questions:
+
+  - id: database_engine
+    text: "Which database engine?"
+    type: single_choice
+    required: true
+    choices:
+      - value: postgresql
+        label: "PostgreSQL 16"
+        hint: "Recommended for production — full ACID, JSON, partitioning"
+      - value: sqlite
+        label: "SQLite"
+        hint: "Lightweight, no server process — good for Pi 3 / 1GB RAM"
+      - value: mysql
+        label: "MySQL / MariaDB"
+        hint: "Alternative to PostgreSQL — widely supported"
+      - value: mongodb
+        label: "MongoDB"
+        hint: "Document store — less common for this use case"
+      - value: supabase
+        label: "Supabase (managed PostgreSQL)"
+        hint: "Cloud-hosted — requires internet, but no local DB maintenance"
+      - value: planetscale
+        label: "PlanetScale (managed MySQL)"
+        hint: "Cloud-hosted MySQL — requires internet"
+    feeds_into: [architecture, data_model, docker_compose]
+
+  - id: database_location
+    text: "Where will the database run?"
+    type: single_choice
+    required: true
+    depends_on:
+      database_engine: [postgresql, sqlite, mysql, mongodb]
+    choices:
+      - value: local
+        label: "On the Pi (local Docker container)"
+        hint: "Offline-capable — database runs on the Pi itself"
+      - value: external_server
+        label: "External server (LAN or cloud)"
+        hint: "Database on another machine — requires network connectivity"
+      - value: managed_cloud
+        label: "Managed cloud (Supabase, PlanetScale, RDS)"
+        hint: "Cloud-hosted — requires internet, no local DB"
+    feeds_into: [architecture, deployment, connectivity]
+
+  - id: needs_redis
+    text: "Do you need Redis (for Celery task queue, caching, pub/sub)?"
+    type: boolean
+    required: true
+    default: true
+    hint: "Required if using Celery workers for background jobs (reminders, campaigns)"
+    feeds_into: [architecture, docker_compose]
+
+  - id: backup_strategy
+    text: "What backup strategy do you need?"
+    type: single_choice
+    required: false
+    choices:
+      - value: none
+        label: "No automated backups"
+        hint: "Manual backup only — risky for production"
+      - value: local_cron
+        label: "Local cron job (pg_dump to local disk)"
+        hint: "Daily dump to local SSD/SD card"
+      - value: s3_sync
+        label: "Upload to S3-compatible storage"
+        hint: "Daily dump + upload to S3, MinIO, or Backblaze B2"
+      - value: replication
+        label: "Streaming replication to backup server"
+        hint: "Real-time replication — requires second server"
+      - value: usb_backup
+        label: "Backup to USB drive"
+        hint: "Daily dump to USB drive plugged into the Pi"
+    feeds_into: [deployment, architecture]

@@ -1,0 +1,264 @@
+{# env_example.j2
+   .env.example file template.
+
+   Generates environment variables based on chosen providers. Uses Jinja2
+   conditionals to include only relevant sections. Rendered by
+   PromptGenerator._generate_env_example() with the full context.
+
+   Variables used:
+     - needs_sms, sms_provider_primary, sms_provider_fallback, sms_sender_id
+     - needs_mpesa, payment_providers
+     - needs_stripe, needs_flutterwave
+     - database_engine, database_location, needs_redis
+     - timezone, currency, languages
+     - multi_tenant, needs_audit_trail, needs_pii_masking, needs_cost_tracking
+     - data_retention_days
+     - organization_name
+#}
+{# ─── Application ─────────────────────────────────────────────────────── #}
+# ============================================================
+# {{ organization_name | default("Hermes Agent") }} — Environment Configuration
+# Copy this file to .env and fill in the values.
+# ============================================================
+
+# ─── App ────────────────────────────────────────────────────────────────
+APP_NAME={{ organization_name | default("Hermes Agent") }}
+APP_ENV=development  # development, staging, production
+APP_PORT=8000
+APP_LOG_LEVEL=info  # debug, info, warning, error
+
+# Admin API token — generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"
+ADMIN_TOKEN=change-me-to-a-secure-token
+
+# ─── Locale ──────────────────────────────────────────────────────────────
+TIMEZONE={{ timezone | default("Africa/Nairobi") }}
+CURRENCY={{ currency | default("KES") }}
+LANGUAGES={{ (languages or ["en"]) | join(",") }}
+
+{# ─── Database ─────────────────────────────────────────────────────────── #}
+{% if database_engine == "postgresql" %}
+# ─── PostgreSQL ──────────────────────────────────────────────────────────
+{% if database_location == "local" %}
+DATABASE_URL=postgresql://agent:change-me@db:5432/agent_db
+{% elif database_location == "external_server" %}
+DATABASE_URL=postgresql://agent:change-me@192.168.1.100:5432/agent_db
+{% elif database_location == "managed_cloud" %}
+DATABASE_URL=postgresql://agent:change-me@db.supabase.co:5432/agent_db
+{% else %}
+DATABASE_URL=postgresql://agent:change-me@db:5432/agent_db
+{% endif %}
+DB_POOL_SIZE=5
+DB_MAX_OVERFLOW=10
+DB_POOL_TIMEOUT=30
+DB_POOL_RECYCLE=1800
+{% elif database_engine == "mysql" %}
+# ─── MySQL ───────────────────────────────────────────────────────────────
+{% if database_location == "local" %}
+DATABASE_URL=mysql://agent:change-me@db:3306/agent_db
+{% else %}
+DATABASE_URL=mysql://agent:change-me@192.168.1.100:3306/agent_db
+{% endif %}
+DB_POOL_SIZE=5
+{% elif database_engine == "sqlite" %}
+# ─── SQLite ──────────────────────────────────────────────────────────────
+DATABASE_URL=sqlite:///./data/agent.db
+{% elif database_engine == "supabase" %}
+# ─── Supabase (Managed PostgreSQL) ────────────────────────────────────────
+DATABASE_URL=postgresql://agent:change-me@db.xxxxxx.supabase.co:5432/postgres
+{% elif database_engine == "planetscale" %}
+# ─── PlanetScale (Managed MySQL) ─────────────────────────────────────────
+DATABASE_URL=mysql://agent:change-me@xxxxxxxx.us-east-3.psdb.cloud/agent_db
+{% endif %}
+
+{# ─── Redis ────────────────────────────────────────────────────────────── #}
+{% if needs_redis %}
+# ─── Redis (Celery broker + cache) ───────────────────────────────────────
+REDIS_URL=redis://redis:6379/0
+REDIS_PASSWORD=change-me
+CELERY_BROKER_URL=redis://redis:6379/0
+CELERY_RESULT_BACKEND=redis://redis:6379/1
+CELERY_TIMEZONE={{ timezone | default("Africa/Nairobi") }}
+{% endif %}
+
+{# ─── SMS Provider ─────────────────────────────────────────────────────── #}
+{% if needs_sms %}
+# ─── SMS Provider ────────────────────────────────────────────────────────
+SMS_PROVIDER_PRIMARY={{ sms_provider_primary }}
+
+{% if sms_provider_primary == "africas_talking" %}
+# Africa's Talking
+AT_USERNAME=your_username
+AT_API_KEY=your_api_key
+AT_SENDER_ID={{ sms_sender_id if sms_sender_id != "not_sure" else "" }}
+AT_SANDBOX=true  # Set to false for production
+{% elif sms_provider_primary == "twilio" %}
+# Twilio
+TWILIO_ACCOUNT_SID=your_account_sid
+TWILIO_AUTH_TOKEN=your_auth_token
+TWILIO_PHONE_NUMBER=+1234567890
+{% elif sms_provider_primary == "vonage" %}
+# Vonage (Nexmo)
+VONAGE_API_KEY=your_api_key
+VONAGE_API_SECRET=your_api_secret
+VONAGE_SENDER_ID={{ organization_name | default("AGENT") | upper | truncate(11, true, "") }}
+{% elif sms_provider_primary == "messagebird" %}
+# MessageBird
+MESSAGEBIRD_API_KEY=your_api_key
+MESSAGEBIRD_SENDER_ID={{ organization_name | default("AGENT") | upper | truncate(11, true, "") }}
+{% elif sms_provider_primary == "usb_modem" %}
+# USB GSM Modem
+USB_MODEM_PORT=/dev/ttyUSB0
+USB_MODEM_BAUDRATE=9600
+USB_MODEM_PIN=  # SIM PIN if locked (leave empty if no PIN)
+{% elif sms_provider_primary == "custom" %}
+# Custom SMS Gateway
+SMS_GATEWAY_URL=http://your-gateway:8080/send
+SMS_GATEWAY_API_KEY=your_api_key
+{% endif %}
+
+{% if sms_provider_fallback and sms_provider_fallback != "none" %}
+# Fallback SMS Provider
+SMS_PROVIDER_FALLBACK={{ sms_provider_fallback }}
+{% if sms_provider_fallback == "twilio" %}
+TWILIO_FALLBACK_ACCOUNT_SID=your_fallback_sid
+TWILIO_FALLBACK_AUTH_TOKEN=your_fallback_token
+TWILIO_FALLBACK_PHONE_NUMBER=+1234567890
+{% elif sms_provider_fallback == "africas_talking" %}
+AT_FALLBACK_USERNAME=your_fallback_username
+AT_FALLBACK_API_KEY=your_fallback_api_key
+{% elif sms_provider_fallback == "vonage" %}
+VONAGE_FALLBACK_API_KEY=your_fallback_key
+VONAGE_FALLBACK_API_SECRET=your_fallback_secret
+{% elif sms_provider_fallback == "usb_modem" %}
+USB_MODEM_FALLBACK_PORT=/dev/ttyUSB1
+{% endif %}
+{% endif %}
+
+{% if needs_cost_tracking %}
+# ─── SMS Cost Tracking ───────────────────────────────────────────────────
+SMS_DAILY_BUDGET_CAP=100  # Maximum {{ currency | default("KES") }} per day
+SMS_COST_PER_SEGMENT=0.8  # Cost per SMS segment in {{ currency | default("KES") }}
+{% endif %}
+{% endif %}
+
+{# ─── M-Pesa ──────────────────────────────────────────────────────────── #}
+{% if needs_mpesa %}
+# ─── M-Pesa (Safaricom Daraja API) ───────────────────────────────────────
+MPESA_ENVIRONMENT=sandbox  # sandbox or production
+MPESA_CONSUMER_KEY=your_consumer_key
+MPESA_CONSUMER_SECRET=your_consumer_secret
+MPESA_PASSKEY=your_passkey
+MPESA_SHORTCODE=174379  # Sandbox: 174379, Production: your Paybill
+MPESA_CALLBACK_URL=https://your-domain.com/webhooks/payments/mpesa/stk
+MPESA_C2B_CONFIRMATION_URL=https://your-domain.com/webhooks/payments/mpesa/c2b/confirmation
+MPESA_C2B_VALIDATION_URL=https://your-domain.com/webhooks/payments/mpesa/c2b/validation
+{% endif %}
+
+{# ─── Other Payment Providers ─────────────────────────────────────────── #}
+{% if needs_stripe %}
+# ─── Stripe ──────────────────────────────────────────────────────────────
+STRIPE_SECRET_KEY=sk_test_your_key
+STRIPE_WEBHOOK_SECRET=whsec_your_webhook_secret
+STRIPE_PUBLISHABLE_KEY=pk_test_your_key
+{% endif %}
+
+{% if needs_flutterwave %}
+# ─── Flutterwave ─────────────────────────────────────────────────────────
+FLW_SECRET_KEY=FLWSECK-your_key
+FLW_PUBLIC_KEY=FLWPUBK-your_key
+FLW_WEBHOOK_SECRET_HASH=your_hash
+{% endif %}
+
+{# ─── Multi-Tenancy ───────────────────────────────────────────────────── #}
+{% if multi_tenant %}
+# ─── Multi-Tenancy ───────────────────────────────────────────────────────
+MULTI_TENANT=true
+DEFAULT_TENANT_ID=default
+{% endif %}
+
+{# ─── Security & Compliance ──────────────────────────────────────────── #}
+{% if needs_audit_trail %}
+# ─── Audit Trail ─────────────────────────────────────────────────────────
+AUDIT_LOG_ENABLED=true
+AUDIT_LOG_RETENTION_DAYS={{ data_retention_days | default("180") }}
+{% endif %}
+
+{% if needs_pii_masking %}
+# ─── PII Masking ──────────────────────────────────────────────────────────
+PII_MASKING_ENABLED=true
+PII_MASK_PHONE=true
+PII_MASK_NAME=true
+{% endif %}
+
+{% if data_retention_days %}
+# ─── Data Retention ──────────────────────────────────────────────────────
+DATA_RETENTION_DAYS={{ data_retention_days }}
+{% endif %}
+
+{# ─── Connectivity ────────────────────────────────────────────────────── #}
+{% if conn_offline_capable %}
+# ─── Offline Resilience ───────────────────────────────────────────────────
+CONNECTIVITY_CHECK_INTERVAL={{ connectivity_check_interval | default("30") }}
+BACKLOG_FLUSH_STRATEGY={{ backlog_flush_strategy | default("throttled") }}
+BACKLOG_FLUSH_RATE=10  # Messages per second when flushing
+{% endif %}
+
+{# ─── Business Hours & Quiet Hours ───────────────────────────────────── #}
+{% if needs_business_hours %}
+# ─── Business Hours ──────────────────────────────────────────────────────
+BUSINESS_HOURS_ENABLED=true
+BUSINESS_HOURS_MON=08:00-17:00
+BUSINESS_HOURS_TUE=08:00-17:00
+BUSINESS_HOURS_WED=08:00-17:00
+BUSINESS_HOURS_THU=08:00-17:00
+BUSINESS_HOURS_FRI=08:00-17:00
+BUSINESS_HOURS_SAT=09:00-13:00
+BUSINESS_HOURS_SUN=closed
+{% endif %}
+
+{% if needs_quiet_hours %}
+# ─── Quiet Hours (no SMS during this window) ──────────────────────────────
+QUIET_HOURS_ENABLED=true
+QUIET_HOURS_START=21:00
+QUIET_HOURS_END=07:00
+{% endif %}
+
+{# ─── Anti-Duplicate ──────────────────────────────────────────────────── #}
+{% if anti_dup_level and anti_dup_level != "none" %}
+# ─── Anti-Duplicate ───────────────────────────────────────────────────────
+ANTI_DUP_LEVEL={{ anti_dup_level }}
+DEDUP_STRATEGY={{ dedup_strategy | default("composite_hash") }}
+{% endif %}
+
+# ─── Webhook URLs ─────────────────────────────────────────────────────────
+{% if needs_sms %}
+INBOUND_SMS_WEBHOOK_URL=https://your-domain.com/webhooks/sms/inbound
+SMS_DELIVERY_WEBHOOK_URL=https://your-domain.com/webhooks/sms/delivery
+{% endif %}
+
+# ─── Monitoring ──────────────────────────────────────────────────────────
+HEALTH_CHECK_ENABLED=true
+{% if "prometheus" in (monitoring or []) %}
+PROMETHEUS_METRICS_ENABLED=true
+{% endif %}
+{% if "sms_alerts" in (monitoring or []) %}
+SMS_ALERTS_ENABLED=true
+SMS_ALERT_ADMIN_PHONE=+254700000000
+{% endif %}
+
+# ─── Backup ───────────────────────────────────────────────────────────────
+{% if backup_strategy == "s3_sync" %}
+BACKUP_STRATEGY=s3
+BACKUP_S3_BUCKET=your-backup-bucket
+BACKUP_S3_REGION=us-east-1
+AWS_ACCESS_KEY_ID=your_key
+AWS_SECRET_ACCESS_KEY=your_secret
+{% elif backup_strategy == "local_cron" %}
+BACKUP_STRATEGY=local
+BACKUP_DIR=/backups
+BACKUP_RETENTION_DAYS=7
+{% elif backup_strategy == "usb_backup" %}
+BACKUP_STRATEGY=usb
+BACKUP_USB_MOUNT=/mnt/usb
+BACKUP_RETENTION_DAYS=14
+{% endif %}

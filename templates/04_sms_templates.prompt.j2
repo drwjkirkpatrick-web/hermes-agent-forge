@@ -1,0 +1,486 @@
+{# 04_sms_templates.prompt.j2
+   SMS/Message Templates Prompt
+   
+   Generates a prompt asking for a JSON template library + style guide
+   for SMS messages.
+   
+   Variables used:
+     - template_tone, languages, is_bilingual, template_variables
+     - include_opt_out_text, template_segment_limit
+     - organization_name, currency, domain_type
+     - Feature flags for domain-specific templates
+#}
+You are a senior content designer and software engineer creating the **SMS Message Template Library** for {{ organization_name | default("the organization") }}, a {{ domain_type_label | default(domain_type) }} agent deployed on Raspberry Pi. You will produce a JSON template library, a rendering engine, and a comprehensive style guide.
+
+Every message sent by the system flows through these templates. They must be concise (respecting SMS segment limits), multilingual, on-brand, and compliant with regulations.
+
+---
+
+## 1. Template Requirements
+
+### Tone
+- **Selected tone:** {{ template_tone | default("professional") }}
+{% if template_tone == "professional" %}
+- Formal, respectful language: "Dear Parent, this is a reminder..."
+- Use full names, proper grammar, no slang
+- Appropriate for schools, clinics, government
+{% elif template_tone == "warm" %}
+- Friendly, personal: "Hi Sarah, just a friendly reminder..."
+- Use first names, conversational but respectful
+- Appropriate for salons, retail, small businesses
+{% elif template_tone == "casual" %}
+- Informal, direct: "Hey! Quick reminder: tuition due in 3 days."
+- Short, punchy, uses contractions
+- Appropriate for youth-focused brands, casual retail
+{% elif template_tone == "urgent" %}
+- Direct, action-oriented: "ACTION REQUIRED: Payment of {{ currency | default("KES") }} 5,000 overdue."
+- Uses capitalization for emphasis
+- Appropriate for late notices, urgent alerts
+{% elif template_tone == "mixed" %}
+- **Mixed tone strategy:** Use different tones for different message types:
+  - Professional for reminders (due_14, due_3, due_today)
+  - Warm for confirmations (payment received, booking confirmed)
+  - Urgent for late notices and overdue alerts
+  - Casual for promotional messages
+{% endif %}
+
+### Languages
+- **Supported languages:** {{ languages | join(", ") }}
+- **Language labels:** {{ languages_labels | join(", ") }}
+{% if is_bilingual %}
+- **Bilingual mode:** The system is bilingual. Each template must have variants in all supported languages. The customer's `preferred_language` field determines which variant is used.
+{% else %}
+- **Monolingual mode:** Templates are in a single language ({{ languages[0] if languages else "en" }}).
+{% endif %}
+
+### Organization Branding
+- **Organization name:** {{ organization_name | default("the organization") }}
+- Templates should include the organization name in the opening or closing
+- Keep it concise — SMS has character limits
+
+### Currency
+- **Currency:** {{ currency | default("KES") }}
+- Format: `{{ currency | default("KES") }} 5,000` (currency code before amount with space)
+- Use thousands separators
+
+---
+
+## 2. Template Variables
+
+The following variables are available for use in templates (referenced as `{{ '{{ variable_name }}' }}` in the JSON):
+
+{% if template_variables %}
+{% for var in template_variables %}
+{% if var == "first_name" %}
+- `{{ '{{ first_name }}' }}` — Customer's first name (e.g., "Sarah")
+{% elif var == "last_name" %}
+- `{{ '{{ last_name }}' }}` — Customer's last name (e.g., "Kamau")
+{% elif var == "organization_name" %}
+- `{{ '{{ organization_name }}' }}` — Organization name (e.g., "{{ organization_name | default("Meru Clinic") }}")
+{% elif var == "amount" %}
+- `{{ '{{ amount }}' }}` — Amount due/paid (e.g., "{{ currency | default("KES") }} 5,000")
+{% elif var == "due_date" %}
+- `{{ '{{ due_date }}' }}` — Due date (e.g., "15 May 2026")
+{% elif var == "balance" %}
+- `{{ '{{ balance }}' }}` — Current outstanding balance (e.g., "{{ currency | default("KES") }} 3,500")
+{% elif var == "support_phone" %}
+- `{{ '{{ support_phone }}' }}` — Support phone number (e.g., "0712 345 678")
+{% elif var == "account_ref" %}
+- `{{ '{{ account_ref }}' }}` — Account reference number (e.g., "INV-2026-001")
+{% elif var == "appointment_date" %}
+- `{{ '{{ appointment_date }}' }}` — Appointment date/time (e.g., "15 May 2026 at 10:00 AM")
+{% elif var == "loyalty_points" %}
+- `{{ '{{ loyalty_points }}' }}` — Loyalty points balance (e.g., "450 points")
+{% elif var == "mpesa_code" %}
+- `{{ '{{ mpesa_code }}' }}` — M-Pesa transaction code (e.g., "QGR7XK2P9B")
+{% elif var == "custom" %}
+- `{{ '{{ custom_* }}' }}` — Custom variables (defined per deployment)
+{% endif %}
+{% endfor %}
+{% else %}
+- `{{ '{{ first_name }}' }}` — Customer's first name
+- `{{ '{{ organization_name }}' }}` — Organization name
+- `{{ '{{ amount }}' }}` — Amount due/paid
+- `{{ '{{ due_date }}' }}` — Due date
+- `{{ '{{ balance }}' }}` — Current balance
+{% endif %}
+
+---
+
+## 3. SMS Segment Limits
+
+{% if template_segment_limit %}
+Segment limit enforcement is **enabled**.
+
+### GSM-7 vs UCS-2
+- **GSM-7 encoding:** 160 characters per segment (standard Latin alphabet)
+- **UCS-2 encoding:** 70 characters per segment (Unicode — needed for non-Latin scripts)
+- **Multi-segment:** 153 chars/segment (GSM-7) or 67 chars/segment (UCS-2) due to UDH header
+
+### Segment Counting
+The template engine must:
+1. Detect if the rendered message contains non-GSM-7 characters (e.g., Swahili, Arabic, Amharic)
+2. Calculate the correct segment count
+3. Log a warning if a message exceeds 1 segment (cost implications)
+4. Optionally truncate long messages to fit within a segment limit
+
+```python
+def count_segments(text: str) -> int:
+    """Count SMS segments for GSM-7 or UCS-2 encoding."""
+    if is_gsm7(text):
+        char_limit = 160
+        multi_limit = 153
+    else:
+        char_limit = 70
+        multi_limit = 67
+    
+    if len(text) <= char_limit:
+        return 1
+    return math.ceil(len(text) / multi_limit)
+```
+
+### Cost Impact
+- Each segment costs money (e.g., ~{{ currency | default("KES") }} 1 per segment)
+- Templates should aim for 1 segment (≤160 chars GSM-7, ≤70 chars UCS-2)
+- If a template exceeds 1 segment, log the segment count and total cost
+{% else %}
+Segment limit enforcement is **disabled**. No character counting required.
+{% endif %}
+
+---
+
+## 4. Opt-Out Instructions
+
+{% if include_opt_out_text %}
+Opt-out instructions are **required** on promotional/marketing messages.
+
+- **Opt-out text to append:** "Reply STOP to opt out"
+- **Placement:** End of promotional messages only
+- **Compliance:** Required by {{ compliance_label | default("most data protection regulations") }}
+- **Exception:** Transactional messages (payment confirmations, appointment reminders) do NOT require opt-out text
+- **Multi-language:** The opt-out text must be translated for each supported language
+
+### Opt-out text by language:
+{% if "sw" in (languages or []) %}
+- Swahili: "Jibu STOP kuacha"
+{% endif %}
+{% if "fr" in (languages or []) %}
+- French: "Répondez STOP pour désinscription"
+{% endif %}
+{% if "am" in (languages or []) %}
+- Amharic: "ለማቆም STOP ይላኩ"
+{% endif %}
+{% if "ar" in (languages or []) %}
+- Arabic: "أرسل STOP لإلغاء الاشتراك"
+{% endif %}
+{% if "pt" in (languages or []) %}
+- Portuguese: "Responda STOP para cancelar"
+{% endif %}
+{% else %}
+Opt-out instructions are **disabled**. No opt-out text appended to messages.
+{% endif %}
+
+---
+
+## 5. Domain-Specific Templates
+
+{% if domain_type == "school" %}
+### School Templates
+
+Design templates for these message types:
+
+**Reminder Templates:**
+1. `due_14` — "Dear {{ '{{ first_name }}' }}, this is a gentle reminder that {{ '{{ organization_name }}' }} tuition of {{ '{{ amount }}' }} is due on {{ '{{ due_date }}' }}. Account ref: {{ '{{ account_ref }}' }}."
+2. `due_3` — "Dear {{ '{{ first_name }}' }}, tuition of {{ '{{ amount }}' }} is due in 3 days ({{ '{{ due_date }}' }}). Please pay before the due date. Ref: {{ '{{ account_ref }}' }}."
+3. `due_today` — "Dear {{ '{{ first_name }}' }}, tuition of {{ '{{ amount }}' }} is due TODAY. Please make payment to avoid late fees. Ref: {{ '{{ account_ref }}' }}."
+4. `late_notice` — "Dear {{ '{{ first_name }}' }}, tuition of {{ '{{ amount }}' }} was due on {{ '{{ due_date }}' }} and is now overdue. Please pay urgently. Contact {{ '{{ support_phone }}' }} for assistance."
+
+**Payment Templates:**
+5. `payment_received` — "Dear {{ '{{ first_name }}' }}, we have received your payment of {{ '{{ amount }}' }}. Thank you. Balance: {{ '{{ balance }}' }}. Ref: {{ '{{ mpesa_code }}' }}."
+
+**Callback/Hardship Templates:**
+6. `callback_request` — "Dear {{ '{{ first_name }}' }}, we received your callback request. Our staff will call you within 24 hours."
+7. `hardship_received` — "Dear {{ '{{ first_name }}' }}, we received your extension request. Our staff will review and respond within 48 hours."
+8. `hardship_approved` — "Dear {{ '{{ first_name }}' }}, your payment extension has been approved. New due date: {{ '{{ due_date }}' }}."
+
+**Inbound Response Templates:**
+9. `status_response` — "Dear {{ '{{ first_name }}' }}, your current balance is {{ '{{ balance }}' }}. Due date: {{ '{{ due_date }}' }}. Ref: {{ '{{ account_ref }}' }}."
+10. `help_response` — "Commands: STATUS (balance), PAID (payment claim), CALL (callback), EXTENSION (payment terms), STOP (opt out)."
+11. `opt_out_confirmation` — "You have been unsubscribed from {{ '{{ organization_name }}' }} SMS. Text START to resubscribe."
+12. `opt_in_confirmation` — "Welcome back! You are now subscribed to {{ '{{ organization_name }}' }} SMS."
+
+{% elif domain_type == "clinic" %}
+### Clinic Templates
+
+**Appointment Reminder Templates:**
+1. `appointment_reminder_24h` — "Dear {{ '{{ first_name }}' }}, this is a reminder for your appointment at {{ '{{ organization_name }}' }} on {{ '{{ appointment_date }}' }}. Reply CALL to reschedule."
+2. `appointment_reminder_2h` — "Dear {{ '{{ first_name }}' }}, your appointment at {{ '{{ organization_name }}' }} is in 2 hours ({{ '{{ appointment_date }}' }}). Please arrive 10 minutes early."
+
+**Medication Adherence:**
+3. `medication_reminder` — "Dear {{ '{{ first_name }}' }}, this is your medication reminder for today. Please take your prescribed medication."
+
+**Payment Templates:**
+4. `payment_received` — "Dear {{ '{{ first_name }}' }}, payment of {{ '{{ amount }}' }} received. Thank you. Ref: {{ '{{ mpesa_code }}' }}."
+
+**Inbound Response Templates:**
+5. `status_response` — "Dear {{ '{{ first_name }}' }}, your next appointment is on {{ '{{ appointment_date }}' }}. Outstanding balance: {{ '{{ balance }}' }}."
+6. `hours_response` — "{{ '{{ organization_name }}' }} hours: Mon-Fri 8AM-5PM, Sat 9AM-1PM, Sun Closed."
+7. `help_response` — "Commands: STATUS (appointment), BOOK (new appointment), CALL (callback), HOURS (opening hours), STOP (opt out)."
+
+{% elif domain_type == "retail" %}
+### Retail Templates
+
+**Credit/Layaway Templates:**
+{% if needs_credit %}
+1. `credit_due_14` — "Hi {{ '{{ first_name }}' }}, your layaway balance of {{ '{{ amount }}' }} is due on {{ '{{ due_date }}' }}. {{ '{{ organization_name }}' }}."
+2. `credit_due_3` — "Hi {{ '{{ first_name }}' }}, your layaway balance of {{ '{{ amount }}' }} is due in 3 days. Please make a payment. {{ '{{ organization_name }}' }}."
+3. `credit_overdue` — "Hi {{ '{{ first_name }}' }}, your layaway balance of {{ '{{ balance }}' }} is overdue. Please contact us at {{ '{{ support_phone }}' }}."
+{% endif %}
+
+**Loyalty Templates:**
+{% if needs_loyalty %}
+4. `points_earned` — "Hi {{ '{{ first_name }}' }}, you earned {{ '{{ loyalty_points }}' }} points! Total: {{ '{{ loyalty_points }}' }}. {{ '{{ organization_name }}' }}."
+5. `points_response` — "Hi {{ '{{ first_name }}' }}, your loyalty points balance: {{ '{{ loyalty_points }}' }}. {{ '{{ organization_name }}' }}."
+{% endif %}
+
+**Campaign Templates:**
+{% if needs_campaigns %}
+6. `promo_general` — "Hi {{ '{{ first_name }}' }}, {{ '{{ organization_name }}' }} has a special offer just for you! Visit us today. Reply STOP to opt out."
+7. `promo_discount` — "Hi {{ '{{ first_name }}' }}, get 20% off this week at {{ '{{ organization_name }}' }}! Show this SMS to redeem. Reply STOP to opt out."
+{% endif %}
+
+**Inbound Response Templates:**
+8. `status_response` — "Hi {{ '{{ first_name }}' }}, your balance: {{ '{{ balance }}' }}. {{ '{{ organization_name }}' }}."
+9. `help_response` — "Commands: STATUS (balance), POINTS (loyalty), PROMO (offers), CALL (callback), STOP (opt out)."
+
+{% elif domain_type == "salon" %}
+### Salon Templates
+
+**Appointment Reminders:**
+1. `appointment_reminder_24h` — "Hi {{ '{{ first_name }}' }}, reminder: your appointment at {{ '{{ organization_name }}' }} is tomorrow at {{ '{{ appointment_date }}' }}. Reply CALL to reschedule."
+2. `appointment_reminder_2h` — "Hi {{ '{{ first_name }}' }}, your appointment at {{ '{{ organization_name }}' }} is in 2 hours. See you soon!"
+
+**Booking Confirmation:**
+3. `booking_confirmed` — "Hi {{ '{{ first_name }}' }}, your appointment at {{ '{{ organization_name }}' }} is confirmed for {{ '{{ appointment_date }}' }}. Reply CALL to reschedule."
+
+**Loyalty:**
+{% if needs_loyalty %}
+4. `points_response` — "Hi {{ '{{ first_name }}' }}, you have {{ '{{ loyalty_points }}' }} loyalty points. {{ '{{ organization_name }}' }}."
+{% endif %}
+
+**Inbound Response Templates:**
+5. `hours_response` — "{{ '{{ organization_name }}' }} hours: Mon-Sat 9AM-7PM, Sun Closed."
+6. `help_response` — "Commands: BOOK (appointment), STATUS (next visit), POINTS (loyalty), CALL (callback), STOP (opt out)."
+
+{% elif domain_type == "farm" %}
+### Farm Templates
+
+**Schedule Reminders:**
+1. `crop_schedule` — "Hello {{ '{{ first_name }}' }}, reminder: {{ '{{ organization_name }}' }} — your {{ '{{ crop_name }}' }} is ready for the next stage. Contact your extension officer."
+
+**Weather Alerts:**
+2. `weather_alert` — "{{ '{{ organization_name }}' }} ALERT: {{ '{{ alert_message }}' }}. Please take necessary precautions."
+
+**Meeting Reminders:**
+3. `meeting_reminder` — "Hello {{ '{{ first_name }}' }}, reminder: cooperative meeting on {{ '{{ due_date }}' }} at {{ '{{ organization_name }}' }}."
+
+**Inbound Response Templates:**
+4. `help_response` — "Commands: STATUS (schedule), CALL (officer), STOP (opt out). {{ '{{ organization_name }}' }}."
+
+{% elif domain_type == "ngo" %}
+### NGO Templates
+
+**Survey Reminders:**
+1. `survey_reminder` — "Hello {{ '{{ first_name }}' }}, {{ '{{ organization_name }}' }} has a survey for you. Please respond when ready."
+
+**Event Reminders:**
+2. `event_reminder` — "Hello {{ '{{ first_name }}' }}, reminder: {{ '{{ organization_name }}' }} event on {{ '{{ due_date }}' }} at {{ '{{ location }}' }}."
+
+**Inbound Response Templates:**
+3. `help_response` — "Commands: STATUS (info), CALL (field officer), STOP (opt out). {{ '{{ organization_name }}' }}."
+
+{% elif domain_type == "church" %}
+### Church Templates
+
+**Event Reminders:**
+1. `event_reminder` — "Hello {{ '{{ first_name }}' }}, {{ '{{ organization_name }}' }} reminds you: {{ '{{ event_name }}' }} on {{ '{{ due_date }}' }}. God bless."
+
+**Donation Templates:**
+{% if needs_payments %}
+2. `donation_received` — "Dear {{ '{{ first_name }}' }}, thank you for your donation of {{ '{{ amount }}' }} to {{ '{{ organization_name }}' }}. May God bless you."
+{% endif %}
+
+**Inbound Response Templates:**
+3. `help_response` — "Commands: STATUS (events), CALL (pastor), STOP (opt out). {{ '{{ organization_name }}' }}."
+
+{% elif domain_type == "property" %}
+### Property Management Templates
+
+**Rent Reminders:**
+1. `rent_due_14` — "Dear {{ '{{ first_name }}' }}, your rent of {{ '{{ amount }}' }} for {{ '{{ organization_name }}' }} is due on {{ '{{ due_date }}' }}."
+2. `rent_due_3` — "Dear {{ '{{ first_name }}' }}, rent of {{ '{{ amount }}' }} is due in 3 days. {{ '{{ organization_name }}' }}."
+3. `rent_overdue` — "Dear {{ '{{ first_name }}' }}, your rent of {{ '{{ balance }}' }} is overdue. Please pay urgently or contact {{ '{{ support_phone }}' }}."
+
+**Maintenance:**
+4. `maintenance_update` — "Dear {{ '{{ first_name }}' }}, your maintenance request has been updated: {{ '{{ status }}' }}. {{ '{{ organization_name }}' }}."
+
+**Inbound Response Templates:**
+5. `help_response` — "Commands: STATUS (balance), CALL (agent), STOP (opt out). {{ '{{ organization_name }}' }}."
+
+{% elif domain_type == "logistics" %}
+### Logistics Templates
+
+**Delivery Notifications:**
+1. `delivery_scheduled` — "Hello {{ '{{ first_name }}' }}, your delivery ({{ '{{ tracking_number }}' }}) is scheduled for {{ '{{ due_date }}' }}. {{ '{{ organization_name }}' }}."
+2. `delivery_in_transit` — "Hello {{ '{{ first_name }}' }}, your delivery ({{ '{{ tracking_number }}' }}) is on the way! Track: {{ '{{ organization_name }}' }}."
+3. `delivery_arrived` — "Hello {{ '{{ first_name }}' }}, your delivery ({{ '{{ tracking_number }}' }}) has arrived. Please confirm receipt."
+
+**Inbound Response Templates:**
+4. `status_response` — "Hi {{ '{{ first_name }}' }}, your delivery ({{ '{{ tracking_number }}' }}) status: {{ '{{ status }}' }}."
+5. `help_response` — "Commands: STATUS (order), CALL (support), STOP (opt out). {{ '{{ organization_name }}' }}."
+
+{% else %}
+### Custom Domain Templates
+
+Design templates appropriate for the following domain:
+> {{ domain_description | default("Custom domain — define templates based on the description") }}
+
+Include at minimum:
+1. A 14-day upcoming reminder
+2. A 3-day reminder
+3. A day-of reminder
+4. A late/overdue notice
+5. A payment received confirmation
+6. A status response (for STATUS keyword)
+7. A help response (for HELP keyword)
+8. An opt-out confirmation (for STOP keyword)
+9. An opt-in confirmation (for START keyword)
+{% endif %}
+
+---
+
+## 6. JSON Template Library Structure
+
+Design the template library as a JSON file (`domain/templates.json`):
+
+```json
+{
+  "version": "1.0",
+  "organization": "{{ organization_name | default("Organization") }}",
+  "default_language": "{{ languages[0] if languages else "en" }}",
+  "templates": {
+    "due_14": {
+      "type": "reminder",
+      "transactional": true,
+      "languages": {
+        "en": {
+          "subject": "14-day reminder",
+          "body": "Dear {{ '{{ first_name }}' }}, ...",
+          "segment_estimate": 1
+        }
+{% if "sw" in (languages or []) %}
+        ,
+        "sw": {
+          "subject": "Kumbusho siku 14",
+          "body": "Mpende{{ '{{ first_name }}' }}, ...",
+          "segment_estimate": 1
+        }
+{% endif %}
+      }
+    },
+    "payment_received": {
+      "type": "confirmation",
+      "transactional": true,
+      "languages": {
+        "en": {
+          "body": "Dear {{ '{{ first_name }}' }}, payment of {{ '{{ amount }}' }} received..."
+        }
+      }
+    }
+{% if needs_campaigns or include_opt_out_text %}
+    ,
+    "promo_general": {
+      "type": "campaign",
+      "transactional": false,
+      "append_opt_out": true,
+      "languages": {
+        "en": {
+          "body": "Hi {{ '{{ first_name }}' }}, special offer! ... Reply STOP to opt out"
+        }
+      }
+    }
+{% endif %}
+  }
+}
+```
+
+---
+
+## 7. Template Rendering Engine
+
+Design the template rendering module (`domain/template_engine.py`):
+
+```python
+class TemplateEngine:
+    def render(self, template_id: str, language: str, variables: dict) -> str:
+        """Render a template with variables in the specified language."""
+        template = self._get_template(template_id, language)
+        rendered = self._substitute(template.body, variables)
+        {% if template_segment_limit %}
+        segments = count_segments(rendered)
+        if segments > 1:
+            logger.warning(f"Template {template_id} renders to {segments} segments")
+        {% endif %}
+        {% if include_opt_out_text %}
+        if not template.transactional:
+            rendered = self._append_opt_out(rendered, language)
+        {% endif %}
+        return rendered
+```
+
+---
+
+## Deliver
+
+Produce the following template deliverables:
+
+1. **JSON Template Library** (`domain/templates.json`):
+   - All templates defined above
+   - All language variants for each template
+   - Template metadata (type, transactional flag, segment estimate)
+   - Opt-out text per language
+
+2. **Template Engine** (`domain/template_engine.py`):
+   - `TemplateEngine` class with `render()` method
+   - Variable substitution (Jinja2 or custom)
+   - Language fallback (preferred → default)
+   {% if template_segment_limit %}- Segment counting and warning{% endif %}
+   {% if include_opt_out_text %}- Opt-out text appending for non-transactional messages{% endif %}
+   - Template validation (missing variables, encoding issues)
+
+3. **Style Guide** (`docs/sms-style-guide.md`):
+   - Tone guidelines with examples
+   - Character count targets (≤160 GSM-7, ≤70 UCS-2)
+   - Variable usage rules
+   - Opt-out text requirements
+   - Language-specific notes (grammar, formality levels)
+   - Domain-specific message conventions
+   - Forbidden content (no threats, no false urgency in reminders)
+
+4. **Unit Tests** (`tests/test_templates.py`):
+   - Test each template renders without errors
+   - Test all language variants
+   - Test variable substitution
+   {% if template_segment_limit %}- Test segment counting (GSM-7 and UCS-2){% endif %}
+   {% if include_opt_out_text %}- Test opt-out text appending{% endif %}
+   - Test missing variable handling
+   - Test template for empty/null values
+
+5. **Template Admin API** (`api/templates.py`):
+   - GET `/templates` — list all templates
+   - GET `/templates/{id}` — get specific template
+   - PUT `/templates/{id}` — update template body
+   - POST `/templates/{id}/preview` — render with sample variables
+   - Admin-only access
+
+Produce production-ready code. All templates must be tested for segment limits, encoding compatibility, and correct variable rendering.

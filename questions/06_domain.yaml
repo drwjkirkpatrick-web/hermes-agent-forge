@@ -1,0 +1,73 @@
+# ==============================================================================
+# Question Bank: Domain / Use Case
+# Determines the business domain and what the agent actually does.
+# Answers feed into: ALL prompts (this drives the entire template set)
+# ==============================================================================
+
+category: domain
+label: "Domain / Use Case"
+description: "What is the agent for? What business or organization?"
+
+questions:
+
+  - id: domain_type
+    text: "What type of organization is this agent for?"
+    type: single_choice
+    required: true
+    choices:
+      - value: school
+        label: "School / Educational institution"
+        hint: "Tuition reminders, parent communication, attendance"
+      - value: clinic
+        label: "Clinic / Medical practice"
+        hint: "Appointment reminders, medication adherence, test results"
+      - value: retail
+        label: "Retail shop / Store"
+        hint: "Promotions, loyalty points, layaway, credit tracking"
+      - value: salon
+        label: "Salon / Spa / Service business"
+        hint: "Booking reminders, service menus, loyalty"
+      - value: farm
+        label: "Farm / Agriculture cooperative"
+        hint: "Crop schedules, weather alerts, market prices, member comms"
+      - value: ngo
+        label: "NGO / Nonprofit"
+        hint: "Beneficiary communication, field worker coordination, surveys"
+      - value: church
+        label: "Church / Religious organization"
+        hint: "Event reminders, donation tracking, member communication"
+      - value: property
+        label: "Property management / Real estate"
+        hint: "Rent reminders, maintenance requests, tenant communication"
+      - value: logistics
+        label: "Logistics / Delivery"
+        hint: "Delivery notifications, driver coordination, tracking"
+      - value: government
+        label: "Government / Public sector"
+        hint: "Citizen notifications, service alerts, public health"
+      - value: custom
+        label: "Custom / Other"
+        hint: "Define your own domain — you'll describe it in the next question"
+    feeds_into: [all]
+
+  - id: domain_description
+    text: "Describe what the agent should do in 2-3 sentences."
+    type: free_text
+    required: true
+    hint: "Example: 'A clinic in rural Kenya that sends appointment reminders via SMS, confirms M-Pesa payments, and lets patients book appointments by texting keywords.'"
+    feeds_into: [architecture, mvp_scaffold]
+
+  - id: organization_name
+    text: "What is the organization name (for templates and branding)?"
+    type: free_text
+    required: true
+    hint: "Example: 'Meru Family Clinic', 'St. Mary's School', 'Mama Mboga Shop'"
+    feeds_into: [templates, env_template]
+
+  - id: multi_tenant
+    text: "Does the agent serve multiple organizations (multi-tenant)?"
+    type: boolean
+    required: false
+    default: false
+    hint: "Multi-tenant = one deployment serves multiple schools/clinics/shops with isolated data"
+    feeds_into: [architecture, data_model]

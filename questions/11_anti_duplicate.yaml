@@ -1,0 +1,48 @@
+# ==============================================================================
+# Question Bank: Anti-Duplicate Algorithm
+# Determines the level of duplicate prevention needed.
+# Answers feed into: architecture prompt, data model, scheduler
+# ==============================================================================
+
+category: anti_duplicate
+label: "Anti-Duplicate Algorithm"
+description: "How critical is preventing duplicate messages?"
+
+questions:
+
+  - id: anti_dup_level
+    text: "What level of duplicate prevention do you need?"
+    type: single_choice
+    required: true
+    choices:
+      - value: full_12_layer
+        label: "Full 12-layer algorithm (battle-tested)"
+        hint: "Deterministic message keys, DB constraints, FOR UPDATE SKIP LOCKED, provider idempotency, webhook dedup, state machine, business-logic suppression. Recommended for production."
+      - value: standard_6_layer
+        label: "Standard 6-layer (message key + DB unique + state machine)"
+        hint: "Good for most cases — catches 99% of duplicates"
+      - value: basic_3_layer
+        label: "Basic 3-layer (message key + DB unique + status check)"
+        hint: "Minimal — for low-volume or non-critical systems"
+      - value: none
+        label: "No duplicate prevention"
+        hint: "Not recommended — duplicates will occur under load"
+    feeds_into: [architecture, data_model, scheduler]
+
+  - id: dedup_strategy
+    text: "How should message keys be generated for deduplication?"
+    type: single_choice
+    required: true
+    depends_on:
+      anti_dup_level: [full_12_layer, standard_6_layer, basic_3_layer]
+    choices:
+      - value: composite_hash
+        label: "Composite hash (entity_id + type + date + business_id)"
+        hint: "Deterministic — same inputs always produce the same key"
+      - value: uuid
+        label: "UUID v5 (namespace + entity identifiers)"
+        hint: "Deterministic + namespaced — good for multi-tenant"
+      - value: natural_key
+        label: "Natural key (business_id:customer_id:reminder_type:date)"
+        hint: "Human-readable — easy to debug"
+    feeds_into: [data_model, scheduler]

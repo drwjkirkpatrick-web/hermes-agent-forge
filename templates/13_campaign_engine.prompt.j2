@@ -1,0 +1,519 @@
+{# 13_campaign_engine.prompt.j2
+   Campaign + Segmentation Engine Prompt
+
+   Only renders if needs_campaigns or needs_segmentation is true. Generates
+   a prompt asking for the campaign model, segment model, frequency caps,
+   campaign builder, segment targeting, dedup via campaign-specific message
+   key, loyalty points tracking, and credit/layaway balance reminders.
+
+   Variables used:
+     - needs_campaigns, needs_segmentation, needs_loyalty, needs_credit
+     - currency, languages, anti_dup_level, dedup_strategy, timezone
+     - organization_name, domain_type, sms_provider_label
+     - Derived: anti_dup_full, anti_dup_standard, anti_dup_basic, is_bilingual
+#}
+{# This template is only generated when needs_campaigns or needs_segmentation is True #}
+You are a senior software engineer designing the **Campaign and Segmentation Engine** for {{ organization_name | default("the organization") }}, a {{ domain_type_label | default(domain_type) }} agent. This engine enables targeted bulk SMS campaigns to customer segments, with frequency caps to prevent spamming, deduplication to prevent duplicates, and — if enabled — loyalty points and credit/layaway balance reminders. It runs on a Raspberry Pi via Celery.
+
+---
+
+## 1. Feature Scope
+
+- **Campaigns:** {{ "Enabled" if needs_campaigns else "Disabled" }}
+- **Segmentation:** {{ "Enabled" if needs_segmentation else "Disabled" }}
+- **Loyalty points:** {{ "Enabled" if needs_loyalty else "Disabled" }}
+- **Credit / layaway:** {{ "Enabled" if needs_credit else "Disabled" }}
+- **Currency:** {{ currency | default("KES") }}
+- **Languages:** {{ languages_labels | join(", ") }}
+- **Anti-duplicate level:** {{ anti_dup_level | default("standard_6_layer") }}
+
+---
+
+{% if needs_campaigns %}
+## 2. Campaign Model
+
+Design a `Campaign` model that stores campaign configuration and tracks execution state.
+
+### Schema
+
+```python
+class Campaign(Base):
+    __tablename__ = "campaigns"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(200), nullable=False)
+    description = Column(Text, nullable=True)
+
+    # Message content
+    message_template = Column(Text, nullable=False)  # Jinja2 template body
+    {% if is_bilingual %}
+    message_templates = Column(JSONB, nullable=True)
+    # e.g., {"en": "Hello! ...", "sw": "Habari! ..."}
+    {% endif %}
+
+    # Targeting
+    segment_id = Column(Integer, ForeignKey("customer_segments.id"), nullable=True)
+
+    # Schedule
+    scheduled_at = Column(DateTime(timezone=True), nullable=True)  # When to start
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Frequency caps
+    max_per_customer_per_day = Column(Integer, default=1)
+    max_per_customer_per_week = Column(Integer, default=2)
+    max_per_customer_per_month = Column(Integer, default=5)
+
+    # State
+    status = Column(String(20), default="draft")  # draft, scheduled, running, paused, completed, cancelled
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+    # Metrics (updated during execution)
+    total_recipients = Column(Integer, default=0)
+    sent_count = Column(Integer, default=0)
+    delivered_count = Column(Integer, default=0)
+    failed_count = Column(Integer, default=0)
+    opt_out_count = Column(Integer, default=0)
+
+    # Cost tracking
+    estimated_cost = Column(Numeric(10, 2), nullable=True)
+    actual_cost = Column(Numeric(10, 2), nullable=True)
+```
+
+### Campaign State Machine
+```
+draft → scheduled → running → completed
+                    ↓
+                  paused → running (resume)
+                    ↓
+                cancelled
+```
+
+- `draft` — Being configured, not ready to send
+- `scheduled` — Configured and scheduled for a future time
+- `running` — Dispatch in progress
+- `paused` — Temporarily halted (can resume)
+- `completed` — All messages sent or attempted
+- `cancelled` — Aborted; no further sends
+
+### Frequency Caps
+
+Design a `CampaignDeliveryLog` that tracks every campaign message sent to a customer, enabling frequency cap enforcement:
+
+```python
+class CampaignDeliveryLog(Base):
+    __tablename__ = "campaign_delivery_log"
+
+    id = Column(BigInteger, primary_key=True)
+    campaign_id = Column(Integer, ForeignKey("campaigns.id"), nullable=False)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False)
+    message_id = Column(Integer, ForeignKey("outbox_messages.id"), nullable=True)
+    sent_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    status = Column(String(20), default="pending")
+
+    __table_args__ = (
+        Index("idx_cdl_customer_date", "customer_id", "sent_at"),
+    )
+```
+
+### Frequency Cap Check
+
+```python
+def can_send_campaign_to_customer(db, customer_id: int, campaign: Campaign) -> bool:
+    """Check frequency caps before sending."""
+    now = datetime.now(timezone.utc)
+
+    # Daily cap
+    today_count = db.query(CampaignDeliveryLog).filter(
+        CampaignDeliveryLog.customer_id == customer_id,
+        CampaignDeliveryLog.sent_at >= now.replace(hour=0, minute=0, second=0),
+    ).count()
+    if today_count >= campaign.max_per_customer_per_day:
+        return False
+
+    # Weekly cap
+    week_ago = now - timedelta(days=7)
+    week_count = db.query(CampaignDeliveryLog).filter(
+        CampaignDeliveryLog.customer_id == customer_id,
+        CampaignDeliveryLog.sent_at >= week_ago,
+    ).count()
+    if week_count >= campaign.max_per_customer_per_week:
+        return False
+
+    # Monthly cap
+    month_ago = now - timedelta(days=30)
+    month_count = db.query(CampaignDeliveryLog).filter(
+        CampaignDeliveryLog.customer_id == customer_id,
+        CampaignDeliveryLog.sent_at >= month_ago,
+    ).count()
+    if month_count >= campaign.max_per_customer_per_month:
+        return False
+
+    return True
+```
+{% endif %}
+
+---
+
+{% if needs_segmentation %}
+## 3. Customer Segment Model
+
+Design a `CustomerSegment` model that groups customers for targeted campaigns.
+
+### Schema
+
+```python
+class CustomerSegment(Base):
+    __tablename__ = "customer_segments"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), nullable=False)  # e.g., "VIP", "At-Risk", "New"
+    description = Column(Text, nullable=True)
+
+    # Segment type: how membership is determined
+    segment_type = Column(String(30), nullable=False)
+    # "static"  — manually assigned customers
+    # "dynamic" — rule-based (evaluated at query time)
+
+    # Dynamic segment rules (JSON, evaluated at query time)
+    rules = Column(JSONB, nullable=True)
+    # Example: {"field": "total_spent", "op": ">=", "value": 10000}
+    # Example: {"field": "last_visit_days", "op": "<=", "value": 30}
+    # Example: {"any": [{"field": "tag", "op": "==", "value": "vip"},
+    #                    {"field": "tag", "op": "==", "value": "loyal"}]}
+
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), onupdate=lambda: datetime.now(timezone.utc))
+
+    # Relationship
+    members = relationship("SegmentMembership", back_populates="segment")
+```
+
+### Segment Types
+
+- **Static:** Customers are explicitly added to the segment (admin API or CSV import). Membership is stored in `segment_membership`.
+- **Dynamic:** Membership is computed at query time by evaluating the `rules` JSON. No stored membership — the segment is always up-to-date.
+
+### Common Segment Definitions
+
+| Segment | Rule | Purpose |
+|---------|------|---------|
+| VIP | `total_spent >= 10000` | High-value customers — exclusive offers |
+| At-Risk | `last_visit_days > 90` | Haven't visited in 3 months — win-back campaigns |
+| New | `created_at >= now() - 30 days` | New customers — onboarding series |
+| Dormant | `last_visit_days > 180` | Inactive — re-engagement campaign |
+| High-Balance | `credit_balance > 0` | Outstanding credit — payment reminders |
+
+### Segment Evaluation
+
+```python
+def evaluate_dynamic_segment(db, segment: CustomerSegment) -> list[Customer]:
+    """Return all customers matching the segment's dynamic rules."""
+    query = db.query(Customer)
+
+    rules = segment.rules
+    if not rules:
+        return []
+
+    # Apply rules as filters
+    if rules.get("field") == "total_spent":
+        if rules["op"] == ">=":
+            query = query.filter(Customer.total_spent >= rules["value"])
+        elif rules["op"] == ">":
+            query = query.filter(Customer.total_spent > rules["value"])
+    elif rules.get("field") == "last_visit_days":
+        threshold = datetime.now(timezone.utc) - timedelta(days=rules["value"])
+        if rules["op"] == "<=":
+            query = query.filter(Customer.last_visit_at >= threshold)
+        elif rules["op"] == ">":
+            query = query.filter(Customer.last_visit_at < threshold)
+    elif rules.get("field") == "tag":
+        query = query.filter(Customer.tags.contains([rules["value"]]))
+
+    return query.all()
+```
+{% endif %}
+
+---
+
+{% if needs_campaigns %}
+## 4. Campaign Builder
+
+Design an admin API for creating and managing campaigns:
+
+### Endpoints
+
+- `POST /api/campaigns` — Create a campaign (draft)
+- `PUT /api/campaigns/{id}` — Update campaign configuration
+- `POST /api/campaigns/{id}/schedule` — Schedule for a specific time
+- `POST /api/campaigns/{id}/start` — Start immediately
+- `POST /api/campaigns/{id}/pause` — Pause a running campaign
+- `POST /api/campaigns/{id}/resume` — Resume a paused campaign
+- `POST /api/campaigns/{id}/cancel` — Cancel a campaign
+- `GET /api/campaigns/{id}/metrics` — Get delivery metrics
+- `GET /api/campaigns` — List campaigns (with status filter)
+
+### Campaign Dispatch Flow
+
+```
+1. Admin creates campaign (draft) → configures template + segment + schedule
+2. Admin schedules or starts campaign
+3. Celery Beat dispatch task picks up scheduled campaigns
+4. For each campaign:
+   a. Evaluate segment → get customer list
+   b. For each customer:
+      - Check frequency caps (can_send_campaign_to_customer)
+      - Check opt-out status
+      - Generate campaign-specific message_key (dedup)
+      - Insert into outbox (ON CONFLICT DO NOTHING)
+      - Log to campaign_delivery_log
+   c. Update campaign metrics
+5. Outbox workers send the messages (via existing sms_send queue)
+6. Delivery callbacks update metrics
+```
+
+### Batch Dispatch
+
+Campaigns can have hundreds or thousands of recipients. Dispatch in batches of 50 to avoid memory spikes on the Pi:
+
+```python
+@celery_app.task
+def dispatch_campaign_batch(campaign_id: int, offset: int = 0, batch_size: int = 50):
+    """Dispatch a batch of campaign messages."""
+    campaign = db.query(Campaign).get(campaign_id)
+    customers = get_campaign_recipients(campaign, offset=offset, limit=batch_size)
+
+    for customer in customers:
+        if not can_send_campaign_to_customer(db, customer.id, campaign):
+            continue
+        if customer.opted_out:
+            continue
+
+        # Generate campaign-specific message_key for dedup
+        message_key = f"campaign:{campaign.id}:customer:{customer.id}"
+
+        # Insert into outbox (idempotent)
+        insert_outbox_message(
+            db,
+            message_key=message_key,
+            recipient=customer.phone_number,
+            body=render_campaign_template(campaign, customer),
+            message_type="campaign",
+            priority=10,  # Low priority (reminders are higher)
+            on_conflict="do_nothing",
+        )
+
+    # Update metrics
+    campaign.total_recipients += len(customers)
+    db.commit()
+
+    # If more recipients, schedule next batch
+    if len(customers) == batch_size:
+        dispatch_campaign_batch.apply_async(
+            args=[campaign_id, offset + batch_size, batch_size],
+            countdown=2,  # Small delay between batches
+        )
+    else:
+        campaign.status = "completed"
+        campaign.completed_at = datetime.now(timezone.utc)
+        db.commit()
+```
+{% endif %}
+
+---
+
+## 5. Campaign-Specific Dedup
+
+{% if anti_dup_full or anti_dup_standard or anti_dup_basic %}
+### Dedup via Campaign Message Key
+
+Campaign messages use a **campaign-specific message key** format:
+
+```
+campaign:{campaign_id}:customer:{customer_id}
+```
+
+This ensures:
+- A customer can't receive the same campaign message twice (even if the dispatch task runs twice)
+- The `message_key` UNIQUE constraint on the outbox prevents duplicates at the database level
+- `ON CONFLICT (message_key) DO NOTHING` makes the insert idempotent
+
+{% if anti_dup_full %}
+### Full 12-Layer Dedup for Campaigns
+1. Campaign-specific message key
+2. Database UNIQUE constraint on `message_key`
+3. `ON CONFLICT DO NOTHING`
+4. Transactional outbox insert
+5. `FOR UPDATE SKIP LOCKED` on outbox processing
+6. Status state machine
+7. Provider-side idempotency (`client_message_id` = message_key)
+8. Provider API idempotent behavior
+9. Webhook deduplication (`provider_event_id` UNIQUE)
+10. Reconciliation before retry
+11. Frequency cap suppression (business logic)
+12. Audit trail verification
+{% elif anti_dup_standard %}
+### Standard 6-Layer Dedup for Campaigns
+1. Campaign-specific message key
+2. Database UNIQUE constraint
+3. `ON CONFLICT DO NOTHING`
+4. `FOR UPDATE SKIP LOCKED`
+5. Status state machine
+6. Frequency cap suppression
+{% elif anti_dup_basic %}
+### Basic 3-Layer Dedup for Campaigns
+1. Campaign-specific message key
+2. Database UNIQUE constraint
+3. Status check before send
+{% endif %}
+
+The `message_key` format depends on the dedup strategy:
+{% if dedup_strategy == "composite_hash" %}
+- **Composite hash:** `sha256(f"campaign:{campaign_id}:customer:{customer_id}")` — compact, uniform length
+{% elif dedup_strategy == "uuid" %}
+- **UUID v5:** `uuid5(NAMESPACE_OID, f"campaign:{campaign_id}:customer:{customer_id}")` — namespaced, deterministic
+{% elif dedup_strategy == "natural_key" %}
+- **Natural key:** `campaign:{campaign_id}:customer:{customer_id}` — human-readable, easy to debug
+{% endif %}
+{% else %}
+No formal anti-duplicate is enabled. Campaigns should still use a `message_key` to prevent basic duplicates.
+{% endif %}
+
+---
+
+{% if needs_loyalty %}
+## 6. Loyalty Points Tracking
+
+Design loyalty points tracking integrated with the campaign engine:
+
+### Schema
+
+```python
+class LoyaltyAccount(Base):
+    __tablename__ = "loyalty_accounts"
+
+    customer_id = Column(Integer, ForeignKey("customers.id"), primary_key=True)
+    points_balance = Column(Integer, default=0)
+    lifetime_points = Column(Integer, default=0)  # Total ever earned
+    tier = Column(String(20), default="bronze")   # bronze, silver, gold, platinum
+    updated_at = Column(DateTime(timezone=True), onupdate=lambda: datetime.now(timezone.utc))
+
+class LoyaltyTransaction(Base):
+    __tablename__ = "loyalty_transactions"
+
+    id = Column(BigInteger, primary_key=True)
+    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False)
+    points = Column(Integer, nullable=False)  # Positive = earned, negative = redeemed
+    reason = Column(String(50), nullable=False)  # purchase, referral, redemption, expiry
+    reference_id = Column(String(100), nullable=True)  # Payment ID, etc.
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+```
+
+### Loyalty SMS Campaigns
+- **Points balance update:** Send after a purchase accrues points: "You have {{points}} points. Redeem at {{organization_name}}."
+- **Tier upgrade:** Send when a customer reaches a new tier: "Congratulations! You're now a Gold member."
+- **Points expiring:** Send 14 days before points expire: "Your {{points}} points expire on {{date}}. Redeem soon!"
+{% endif %}
+
+---
+
+{% if needs_credit %}
+## 7. Credit / Layaway Balance Reminders
+
+Design credit/layaway balance reminders that can be triggered as campaigns or standalone reminders:
+
+### Schema
+
+```python
+class CreditAccount(Base):
+    __tablename__ = "credit_accounts"
+
+    customer_id = Column(Integer, ForeignKey("customers.id"), primary_key=True)
+    balance = Column(Numeric(12, 2), default=0)  # Outstanding amount in {{ currency | default("KES") }}
+    credit_limit = Column(Numeric(12, 2), default=0)
+    next_payment_due = Column(DateTime(timezone=True), nullable=True)
+    last_payment_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(DateTime(timezone=True), onupdate=lambda: datetime.now(timezone.utc))
+```
+
+### Balance Reminder Campaigns
+- **Balance check:** Customer texts `BALANCE` → system replies with their current balance
+- **Due date reminder:** Send 3 days before `next_payment_due`: "Your payment of {{currency}} {{amount}} is due on {{date}}."
+- **Overdue notice:** If `next_payment_due` has passed and balance > 0: "Your payment of {{currency}} {{amount}} is overdue. Please pay to avoid late fees."
+- **Credit limit warning:** If balance approaches credit limit: "You have used {{percent}}% of your credit limit."
+{% endif %}
+
+---
+
+## 8. Multi-Language Campaign Support
+
+{% if is_bilingual %}
+This deployment supports multiple languages: {{ languages_labels | join(", ") }}.
+
+- Campaign templates must be defined per-language (`message_templates` JSONB field)
+- Each customer has a `preferred_language` field on the `Customer` model
+- The dispatch task renders the template in the customer's preferred language
+- Fallback to the default language (first in the list) if the customer's preference is not available
+{% else %}
+Single-language deployment ({{ languages_labels | join(", ") | default("English") }}). No multi-language template handling needed.
+{% endif %}
+
+---
+
+## Deliver
+
+Produce the following campaign engine deliverables:
+
+{% if needs_campaigns %}
+1. **`app/models/campaign.py`** — Campaign and CampaignDeliveryLog models
+2. **`app/workers/campaigns.py`** — Campaign dispatch task:
+   - Batch dispatch logic
+   - Frequency cap enforcement
+   - Campaign-specific message_key generation
+3. **`api/campaigns.py`** — Admin API routes for campaign CRUD, scheduling, pause/resume/cancel
+{% endif %}
+
+{% if needs_segmentation %}
+4. **`app/models/segment.py`** — CustomerSegment and SegmentMembership models
+5. **`app/services/segment_evaluator.py`** — Dynamic segment evaluation:
+   - Rule parser
+   - `evaluate_dynamic_segment()` function
+{% endif %}
+
+{% if needs_loyalty %}
+6. **`app/models/loyalty.py`** — LoyaltyAccount and LoyaltyTransaction models
+7. **`app/services/loyalty.py`** — Loyalty points logic:
+   - Accrual on payment
+   - Tier calculation
+   - Expiry handling
+{% endif %}
+
+{% if needs_credit %}
+8. **`app/models/credit.py`** — CreditAccount model
+9. **`app/services/credit.py`** — Credit/layaway balance logic:
+   - Balance updates on payment
+   - Due-date reminder triggers
+   - Credit limit enforcement
+{% endif %}
+
+10. **`tests/test_campaigns.py`** — Tests covering:
+{% if needs_campaigns %}    - Campaign dispatch (batch, frequency caps, dedup)
+    - Campaign state machine (draft → scheduled → running → completed)
+    - Idempotent dispatch (re-run produces no duplicates)
+{% endif %}
+{% if needs_segmentation %}    - Dynamic segment evaluation (VIP, At-Risk, New, Dormant)
+{% endif %}
+{% if needs_loyalty %}    - Loyalty points accrual and tier upgrade
+{% endif %}
+{% if needs_credit %}    - Credit balance reminder triggers
+{% endif %}
+
+11. **`app/templates/campaigns/`** — Sample campaign message templates:
+{% if is_bilingual %}    - Bilingual templates ({{ languages_labels | join(", ") }}){% else %}    - Default language template{% endif %}
+{% if needs_loyalty %}    - Loyalty points balance update
+    - Tier upgrade notification
+{% endif %}
+{% if needs_credit %}    - Credit balance reminder
+    - Overdue payment notice
+{% endif %}

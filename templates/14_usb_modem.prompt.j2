@@ -1,0 +1,522 @@
+{# 14_usb_modem.prompt.j2
+   USB GSM Modem Integration Prompt
+
+   Only renders if needs_usb_modem is true. Generates a prompt asking for
+   the AT command interface, gammu or pyserial integration, SMS send/receive
+   via local SIM, SIM management, signal strength monitoring, and fallback to
+   cloud SMS API when the modem fails.
+
+   Variables used:
+     - hardware_platform, sms_provider_primary, sms_provider_fallback
+     - connectivity_profile, timezone, currency
+     - Derived: conn_offline_capable
+#}
+{# This template is only generated when needs_usb_modem is True #}
+You are a senior embedded systems engineer designing the **USB GSM Modem Integration** for a {{ domain_type_label | default(domain_type) }} agent running on a {{ hardware_platform }}. A USB GSM modem (e.g., Huawei E173, E1550, or similar) is connected to the Pi, enabling SMS send/receive via a local SIM card — **no internet required**. This is critical for offline-first deployments where cloud SMS APIs may be unreachable for extended periods.
+
+The primary SMS provider is **{{ sms_provider_label | default(sms_provider_primary) }}**{% if sms_provider_fallback and sms_provider_fallback != "none" %}, with **{{ sms_provider_fallback }}** as a fallback{% endif %}.
+
+---
+
+## 1. Hardware Context
+
+- **Hardware platform:** {{ hardware_platform }}
+- **Modem:** USB GSM modem (Huawei E173 or similar, connected via USB)
+- **SIM card:** Local SIM with SMS bundle (no data plan required)
+- **Connectivity profile:** {{ connectivity_label | default(connectivity_profile) }}
+{% if conn_offline_capable %}
+- **Critical:** The modem is the primary SMS channel when internet is unavailable. The system must send and receive SMS entirely locally via AT commands.
+{% endif %}
+
+### USB Modem Architecture
+
+```
+┌──────────────┐    USB     ┌──────────────┐    GSM    ┌──────────────┐
+│  Raspberry Pi │───────────│  USB Modem    │──────────│  SIM Card     │
+│  (FastAPI +   │           │  (Huawei E173) │          │  (Safaricom/  │
+│   Celery)     │           │  AT Commands  │          │   MTN/Airtel) │
+└──────────────┘           └──────────────┘          └──────────────┘
+       │
+       ▼
+┌──────────────┐
+│  pyserial /  │
+│  gammu       │
+│  (serial     │
+│   interface) │
+└──────────────┘
+```
+
+---
+
+## 2. AT Command Interface
+
+Design an AT command interface for communicating with the modem over a serial port (`/dev/ttyUSB0` or similar).
+
+### Core AT Commands
+
+| Command | Purpose | Response |
+|---------|---------|----------|
+| `AT` | Check modem is responsive | `OK` |
+| `AT+CMGF=1` | Set SMS text mode (vs PDU mode) | `OK` |
+| `AT+CNMI=2,1,0,2,0` | Configure new message indication | `OK` |
+| `AT+CMGS="+254712345678"` | Send SMS (text mode) | `> ` prompt, then Ctrl+Z |
+| `AT+CMGL="ALL"` | List all stored messages | Message list |
+| `AT+CMGD=1` | Delete message at index 1 | `OK` |
+| `AT+CSQ` | Query signal quality | `+CSQ: <rssi>,<ber>` |
+| `AT+COPS?` | Query current operator | `+COPS: ...` |
+| `AT+CNUM` | Query SIM phone number | `+CNUM: ...` |
+| `AT+CPMS=?` | Query available memory stores | `+CPMS: ...` |
+
+### Signal Quality Interpretation
+
+| RSSI Value | Signal Strength |
+|------------|----------------|
+| 0 | -113 dBm or less (No signal) |
+| 1-9 | Margial |
+| 10-14 | OK |
+| 15-19 | Good |
+| 20-30 | Excellent |
+| 31 | -51 dBm or greater |
+| 99 | Not known/detectable |
+
+### Python Implementation (pyserial)
+
+```python
+import serial
+import time
+import logging
+
+logger = logging.getLogger(__name__)
+
+class ATCommandInterface:
+    """Low-level AT command interface for a USB GSM modem."""
+
+    def __init__(self, port: str = "/dev/ttyUSB0", baudrate: int = 9600, timeout: int = 10):
+        self.port = port
+        self.baudrate = baudrate
+        self.timeout = timeout
+        self._serial = None
+
+    def connect(self):
+        """Open the serial connection to the modem."""
+        self._serial = serial.Serial(
+            self.port,
+            baudrate=self.baudrate,
+            timeout=self.timeout,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+            bytesize=serial.EIGHTBITS,
+        )
+        # Wait for modem to be ready
+        time.sleep(1)
+        self._send_command("AT")  # Check responsiveness
+        self._send_command("AT+CMGF=1")  # Set text mode
+        self._send_command("AT+CNMI=2,1,0,2,0")  # New message indication
+
+    def _send_command(self, command: str, expect: str = "OK") -> str:
+        """Send an AT command and return the response."""
+        self._serial.write(f"{command}\r".encode())
+        response = self._serial.read_until(b"\r\nOK\r\n").decode(errors="replace")
+        if expect not in response and expect != "":
+            logger.warning(f"AT command '{command}' unexpected response: {response}")
+        return response
+
+    def send_sms(self, phone_number: str, message: str) -> bool:
+        """Send an SMS via the modem."""
+        try:
+            # Set recipient
+            self._serial.write(f'AT+CMGS="{phone_number}"\r'.encode())
+            time.sleep(0.5)
+
+            # Send message body + Ctrl+Z (0x1A)
+            self._serial.write(f"{message}\x1A".encode())
+            response = self._serial.read_until(b"\r\nOK\r\n").decode(errors="replace")
+
+            if "OK" in response:
+                logger.info(f"SMS sent to {phone_number} via modem")
+                return True
+            else:
+                logger.error(f"SMS send failed: {response}")
+                return False
+        except Exception as exc:
+            logger.error(f"Modem send error: {exc}")
+            return False
+
+    def read_messages(self) -> list[dict]:
+        """Read all stored SMS messages."""
+        self._serial.write(b'AT+CMGL="ALL"\r')
+        raw = self._serial.read_until(b"\r\nOK\r\n").decode(errors="replace")
+        return self._parse_messages(raw)
+
+    def _parse_messages(self, raw: str) -> list[dict]:
+        """Parse AT+CMGL response into message dicts."""
+        messages = []
+        lines = raw.strip().split("\r\n")
+        i = 0
+        while i < len(lines):
+            if lines[i].startswith("+CMGL:"):
+                # +CMGL: <index>,<status>,<from>,<date>,<time>
+                header = lines[i]
+                body = lines[i + 1] if i + 1 < len(lines) else ""
+                messages.append({
+                    "index": int(header.split(",")[0].replace("+CMGL: ", "")),
+                    "from": header.split(",")[2].strip('"'),
+                    "body": body,
+                    "raw": header,
+                })
+                i += 2
+            else:
+                i += 1
+        return messages
+
+    def delete_message(self, index: int):
+        """Delete a message from the SIM."""
+        self._send_command(f"AT+CMGD={index}")
+
+    def get_signal_quality(self) -> int:
+        """Query signal quality (0-31, 99=unknown)."""
+        response = self._send_command("AT+CSQ", expect="+CSQ:")
+        # +CSQ: 20,0
+        try:
+            return int(response.split("+CSQ:")[1].split(",")[0])
+        except (IndexError, ValueError):
+            return 99
+
+    def get_operator(self) -> str:
+        """Query the current operator name."""
+        response = self._send_command("AT+COPS?", expect="+COPS:")
+        try:
+            # +COPS: 0,0,"SAFARICOM"
+            return response.split('"')[1]
+        except IndexError:
+            return "Unknown"
+
+    def disconnect(self):
+        """Close the serial connection."""
+        if self._serial and self._serial.is_open:
+            self._serial.close()
+```
+
+---
+
+## 3. Gammu Integration (Alternative)
+
+Consider using **Gammu** as a higher-level alternative to raw AT commands. Gammu handles SMS PDU parsing, multipart messages, and USSD.
+
+### Gammu Architecture
+
+```python
+import subprocess
+import json
+
+class GammuAdapter:
+    """SMS adapter using gammu CLI tool."""
+
+    def send_sms(self, phone_number: str, message: str) -> bool:
+        """Send SMS via gammu."""
+        try:
+            result = subprocess.run(
+                ["gammu", "--send", f"{phone_number}", message],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode == 0:
+                return True
+            logger.error(f"Gammu send failed: {result.stderr}")
+            return False
+        except subprocess.TimeoutExpired:
+            logger.error("Gammu send timed out")
+            return False
+
+    def get_messages(self) -> list[dict]:
+        """Retrieve all SMS from the modem."""
+        result = subprocess.run(
+            ["gammu", "getall", "sms"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        # Parse gammu output into structured messages
+        return self._parse_gammu_output(result.stdout)
+```
+
+### Gammu Daemon (gammu-smsd)
+
+For production, use `gammu-smsd` (the daemon) which:
+- Continuously polls for incoming SMS
+- Stores received SMS in a database (MySQL, PostgreSQL, or files)
+- Runs custom handlers on receipt (RunOnReceive directive)
+- Handles multipart messages automatically
+
+**Config: `/etc/gammu-smsdrc`**
+```ini
+[gammu]
+Device = /dev/ttyUSB0
+Connection = at115200
+
+[smsd]
+Service = sql
+Driver = postgresql
+Host = localhost
+User = agent
+Password = ***
+Database = agent_db
+RunOnReceive = /opt/agent/scripts/handle_inbound_sms.sh
+
+[sql]
+InsertIntoReceived = INSERT INTO inbound_sms (sender, text, received_at) VALUES (%P, %e, NOW())
+```
+
+---
+
+## 4. USBModemAdapter (Provider Pattern)
+
+Design a `USBModemAdapter` that implements the same adapter interface as cloud SMS providers (Africa's Talking, Twilio). This allows the system to switch between modem and cloud seamlessly.
+
+```python
+from app.adapters.base import SMSAdapter, SMSResult
+
+class USBModemAdapter(SMSAdapter):
+    """SMS adapter that sends/receives via a local USB GSM modem."""
+
+    def __init__(self, at_interface: ATCommandInterface):
+        self.at = at_interface
+
+    async def send(self, to: str, message: str) -> SMSResult:
+        """Send an SMS via the modem."""
+        # Normalize phone number (strip +, leading 00)
+        normalized = self._normalize_phone(to)
+
+        success = self.at.send_sms(normalized, message)
+        if success:
+            return SMSResult(status="sent", provider="usb_modem", message_id=self._generate_id())
+        else:
+            return SMSResult(status="failed", provider="usb_modem", error="AT command failed")
+
+    async def check_health(self) -> dict:
+        """Check modem health."""
+        signal = self.at.get_signal_quality()
+        operator = self.at.get_operator()
+        return {
+            "status": "ok" if signal > 0 and signal < 99 else "degraded",
+            "signal_strength": signal,
+            "operator": operator,
+            "port": self.at.port,
+        }
+
+    def _normalize_phone(self, phone: str) -> str:
+        """Normalize to international format without +."""
+        phone = phone.strip().replace("+", "")
+        if phone.startswith("00"):
+            phone = phone[2:]
+        elif phone.startswith("0"):
+            phone = "254" + phone[1:]  # Kenya default
+        return phone
+```
+
+---
+
+## 5. Inbound SMS via Modem
+
+Design the inbound SMS handling for the modem:
+
+### Polling Mode
+- A Celery Beat task runs every 30 seconds
+- Calls `at_interface.read_messages()` to fetch all stored SMS
+- For each new message, parse the keyword and process it (same as cloud webhook handler)
+- Delete the message from the SIM after processing (to free up storage)
+
+### Daemon Mode (gammu-smsd)
+- `gammu-smsd` inserts received SMS directly into the database
+- A Celery task monitors the `inbound_sms` table for new entries
+- Process and mark as handled
+
+### Inbound Flow
+
+```
+SMS arrives at SIM → AT+CMGL (poll) or gammu-smsd (daemon)
+  → Parse sender, body, timestamp
+  → Deduplicate (UNIQUE on sender + body + timestamp)
+  → Insert into inbound_messages table
+  → Parse keyword (STOP, BALANCE, CALL, etc.)
+  → Execute business logic
+  → Generate response (if any)
+  → Insert response into outbox
+  → Delete from SIM (if polling mode)
+```
+
+---
+
+## 6. SIM Management
+
+Design SIM management utilities:
+
+- **USSD commands:** Check balance (`*144#`), buy SMS bundle (`*544#`)
+- **SMS storage:** Monitor SIM storage capacity; delete old messages when full
+- **SIM PIN:** Handle SIM PIN if enabled (AT+CPIN)
+- **Operator info:** Query operator name and network type (2G/3G/4G)
+
+```python
+class SIMManager:
+    """Manages the SIM card in the USB modem."""
+
+    def __init__(self, at_interface: ATCommandInterface):
+        self.at = at_interface
+
+    def check_balance(self) -> str:
+        """Check airtime balance via USSD."""
+        # AT+CUSD=1,"*144#",15
+        self.at._send_command('AT+CUSD=1,"*144#",15', expect="+CUSD:")
+        # Parse balance from USSD response
+
+    def get_sim_status(self) -> str:
+        """Check if SIM is ready."""
+        response = self.at._send_command("AT+CPIN?", expect="+CPIN:")
+        if "READY" in response:
+            return "ready"
+        elif "SIM PIN" in response:
+            return "pin_required"
+        elif "SIM PUK" in response:
+            return "puk_required"
+        return "unknown"
+
+    def get_storage_info(self) -> dict:
+        """Check SMS storage capacity."""
+        response = self.at._send_command("AT+CPMS?", expect="+CPMS:")
+        # Parse: +CPMS: "SM",5,50,"SM",5,50,"SM",5,50
+        # Used, total for SM (SIM), ME (modem), MT (total)
+        return {"used": 5, "total": 50}
+```
+
+---
+
+## 7. Signal Strength Monitoring
+
+- **Celery Beat task:** Every 5 minutes, query `AT+CSQ` and log the signal quality
+- **Metrics:** `modem_signal_strength` gauge (0-31)
+- **Alert:** If signal drops to 0 or 99 (not detectable) for more than 10 minutes, alert admin via SMS{% if sms_provider_fallback and sms_provider_fallback != "none" %} (via the cloud fallback provider if online){% endif %}
+- **Health endpoint:** Include modem signal in `/health` response
+
+---
+
+## 8. Fallback to Cloud API
+
+{% if sms_provider_fallback and sms_provider_fallback != "none" %}
+When the USB modem fails (no signal, AT command timeout, SIM error), the system must fall back to the cloud SMS API ({{ sms_provider_fallback }}).
+
+### Fallback Logic
+
+```python
+class SMSDispatcher:
+    """Dispatches SMS via modem with cloud fallback."""
+
+    def __init__(self, modem_adapter: USBModemAdapter, cloud_adapter: SMSAdapter):
+        self.modem = modem_adapter
+        self.cloud = cloud_adapter
+        self.modem_failures = 0
+        self.modem_failure_threshold = 3  # Switch to cloud after 3 failures
+
+    async def send(self, to: str, message: str) -> SMSResult:
+        # Try modem first (if online or always)
+        if self.modem_failures < self.modem_failure_threshold:
+            result = await self.modem.send(to, message)
+            if result.status == "sent":
+                self.modem_failures = 0  # Reset on success
+                return result
+            self.modem_failures += 1
+            logger.warning(f"Modem send failed ({self.modem_failures}/{self.modem_failure_threshold})")
+
+        # Fall back to cloud
+        result = await self.cloud.send(to, message)
+        if result.status == "sent":
+            logger.info("SMS sent via cloud fallback")
+        return result
+```
+{% else %}
+No fallback SMS provider is configured. If the modem fails, SMS sending is paused until the modem recovers. Document this risk and recommend configuring a fallback provider.
+{% endif %}
+
+### Failure Detection
+- **AT timeout:** Modem doesn't respond within 10 seconds → mark as failure
+- **Signal = 0:** No signal for 10 minutes → switch to cloud
+- **SIM error:** `AT+CPIN?` returns anything other than `READY` → switch to cloud
+- **Recovery check:** Every 5 minutes, probe the modem; if it recovers, switch back to modem (preferred for cost savings)
+
+---
+
+## 9. Udev Rules
+
+Create a udev rule to ensure the modem is always assigned the same device path:
+
+**`/etc/udev/rules.d/99-gsm-modem.rules`**
+```
+# Huawei E173 modem — symlink to /dev/gsm-modem
+SUBSYSTEM=="tty", ATTRS{idVendor}=="12d1", ATTRS{idProduct}=="1001", SYMLINK+="gsm-modem"
+```
+
+This ensures the modem is always at `/dev/gsm-modem` regardless of plug order.
+
+---
+
+## Deliver
+
+Produce the following USB modem integration deliverables:
+
+1. **`app/adapters/usb_modem.py`** — `USBModemAdapter` class:
+   - `send()` — Send SMS via AT commands
+   - `check_health()` — Signal strength, operator, port status
+   - Implements the same `SMSAdapter` interface as cloud providers
+
+2. **`app/adapters/at_commands.py`** — `ATCommandInterface` class:
+   - `_send_command()` — Low-level AT command
+   - `send_sms()` — SMS send via AT+CMGS
+   - `read_messages()` — Read stored SMS (AT+CMGL)
+   - `delete_message()` — Delete from SIM (AT+CMGD)
+   - `get_signal_quality()` — AT+CSQ
+   - `get_operator()` — AT+COPS?
+
+3. **`app/adapters/sim_manager.py`** — `SIMManager` class:
+   - Balance check via USSD
+   - SIM status (PIN/PUK)
+   - Storage capacity monitoring
+
+4. **`app/workers/modem_poll.py`** — Celery Beat task:
+   - Poll for inbound SMS every 30 seconds
+   - Parse and insert into `inbound_messages`
+   - Delete processed messages from SIM
+
+5. **`app/workers/modem_health.py`** — Signal monitoring task:
+   - Check signal every 5 minutes
+   - Emit `modem_signal_strength` metric
+   - Alert on signal loss
+
+{% if sms_provider_fallback and sms_provider_fallback != "none" %}
+6. **`app/adapters/dispatcher.py`** — `SMSDispatcher` with fallback:
+   - Try modem first
+   - Fall back to {{ sms_provider_fallback }} after 3 failures
+   - Recovery detection to switch back to modem
+{% endif %}
+
+7. **`deploy/udev/99-gsm-modem.rules`** — Udev rule for consistent device path
+
+{% if conn_offline_capable %}
+8. **`deploy/gammu-smsdrc`** — Gammu SMSD configuration (alternative to polling):
+   - Database backend for inbound SMS
+   - RunOnReceive handler
+{% endif %}
+
+9. **`docs/USB_MODEM_SETUP.md`** — Setup guide:
+   - Compatible modem models (Huawei E173, E1550, E220)
+   - SIM card activation and SMS bundle
+   - udev rule installation
+   - Testing AT commands (minicom, screen)
+   - Troubleshooting (no signal, SIM PIN, wrong port)
+
+10. **`tests/test_usb_modem.py`** — Tests:
+    - AT command parsing (mock serial)
+    - SMS send success and failure
+    - Inbound message parsing
+    - Signal quality interpretation
+    - Fallback to cloud after failures
+    - Phone number normalization

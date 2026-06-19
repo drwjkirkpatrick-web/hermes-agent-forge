@@ -1,0 +1,952 @@
+{# 02_data_model.prompt.j2
+   Data Model + Database Schema Prompt
+   
+   Generates a prompt asking for a production-ready database schema.
+   Includes domain-specific models based on domain_type.
+   
+   Variables used:
+     - database_engine, domain_type, organization_name, multi_tenant
+     - Feature flags (all needs_* variables)
+     - compliance_framework, anti_dup_level, dedup_strategy
+     - needs_pii_masking, needs_audit_trail, data_retention_days
+     - Derived: db_is_postgresql, db_is_sqlite, anti_dup_full, anti_dup_standard
+#}
+You are a senior database architect designing a production-ready schema for a {{ domain_type_label | default(domain_type) }} agent serving {{ organization_name | default("the organization") }}. The database runs on **{{ db_engine_label | default(database_engine) }}** deployed locally on ARM64 hardware (Raspberry Pi).
+
+This schema must support high-throughput SMS sending, payment reconciliation{% if needs_audit_trail %}, immutable audit logging{% endif %}, and survive power failures and unexpected restarts without data corruption.
+
+---
+
+## 1. Database Engine
+
+- **Engine:** {{ db_engine_label | default(database_engine) }}
+{% if db_is_postgresql %}
+- **Version:** PostgreSQL 16
+- **Features to use:** JSONB columns, partial indexes, `FOR UPDATE SKIP LOCKED`, partitioning for large tables, generated columns
+- **ARM64 tuning:** `shared_buffers = 512MB` (or 25% of RAM), `effective_cache_size`, WAL compression
+{% elif db_is_sqlite %}
+- **Version:** SQLite 3 (WAL mode)
+- **Features to use:** WAL mode for concurrent reads, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`
+- **Tuning:** This is a lightweight option — good for low-resource devices but lacks row-level locking
+{% elif db_is_mysql %}
+- **Version:** MySQL 8 / MariaDB 10.11+
+- **Features to use:** JSON columns, generated columns, InnoDB row-level locking
+{% endif %}
+
+{% if multi_tenant %}
+### Multi-Tenancy
+- Every business table includes a `tenant_id` column (UUID or BIGINT)
+- Row-level isolation enforced at the query layer (all queries filter by tenant_id)
+- Consider schema-per-tenant vs. shared-schema approaches — recommend the best fit for this use case
+- Tenant context resolved from API key / subdomain at the application layer
+{% endif %}
+
+---
+
+## 2. Anti-Duplicate Strategy
+
+{% if anti_dup_full %}
+### Full 12-Layer Anti-Duplicate
+The `outbound_messages` table is the heart of the dedup system. Design it with:
+
+- **`message_key`** column: UNIQUE constraint, NOT NULL
+- **Dedup key generation:** {{ dedup_strategy | default("composite_hash") }}
+{% if dedup_strategy == "composite_hash" %}
+  - Key = `SHA256(entity_id + type + date + business_id)`
+  - Deterministic — same inputs always produce the same key
+{% elif dedup_strategy == "uuid" %}
+  - Key = `UUID5(namespace, entity_id + type + date + business_id)`
+  - Deterministic + namespaced — good for multi-tenant isolation
+{% elif dedup_strategy == "natural_key" %}
+  - Key = `business_id:customer_id:reminder_type:date`
+  - Human-readable — easy to debug
+{% endif %}
+- **`ON CONFLICT (message_key) DO NOTHING`** on all inserts
+- Status state machine with immutable terminal states
+{% elif anti_dup_standard %}
+### Standard 6-Layer Anti-Duplicate
+- `message_key` UNIQUE column with deterministic generation
+- `ON CONFLICT DO NOTHING`
+- `FOR UPDATE SKIP LOCKED` for worker claiming
+- Status state machine
+- Business logic suppression (paid → no candidates)
+{% elif anti_dup_basic %}
+### Basic 3-Layer Anti-Duplicate
+- `message_key` UNIQUE column
+- Status check before send
+- Basic suppression rules
+{% else %}
+### No Formal Anti-Duplicate
+- Basic application-level idempotency only
+- No unique constraints on message keys
+{% endif %}
+
+---
+
+## 3. Core Tables (All Domains)
+
+### 3.1 Outbound Messages (The Outbox)
+The transactional outbox — every intended SMS is persisted here before sending.
+
+```sql
+CREATE TABLE outbound_messages (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    message_key     TEXT NOT NULL,  -- Deterministic dedup key
+    recipient_phone  TEXT NOT NULL,
+    recipient_name  TEXT,  -- {% if needs_pii_masking %}Stored masked: "J*** D***"{% else %}Full name{% endif %}
+    body            TEXT NOT NULL,
+    segment_count   INTEGER DEFAULT 1,  -- GSM-7/UCS-2 segment count
+    {% if needs_cost_tracking %}
+    cost_estimate   DECIMAL(10, 4),  -- Estimated cost in {{ currency | default("KES") }}
+    cost_actual     DECIMAL(10, 4),  -- Actual billed cost
+    {% endif %}
+    status          TEXT NOT NULL DEFAULT 'pending',
+                    -- pending, sending, sent, delivered, failed, 
+                    -- unknown_delivery, suppressed
+    message_type    TEXT NOT NULL,  -- reminder, confirmation, campaign, callback_response
+    entity_type     TEXT,  -- invoice, appointment, payment, etc.
+    entity_id       BIGINT,
+    scheduled_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    sent_at         TIMESTAMPTZ,
+    delivered_at    TIMESTAMPTZ,
+    provider_message_id  TEXT,  -- Provider's message ID (e.g., AT message ID)
+    client_message_id    TEXT,  -- Our idempotency key sent to provider
+    failure_reason  TEXT,
+    retry_count     INTEGER DEFAULT 0,
+    max_retries     INTEGER DEFAULT 3,
+    metadata        JSONB,  -- Extra context
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    
+    UNIQUE (message_key{% if multi_tenant %}, tenant_id{% endif %})
+);
+
+-- Partial index for worker claiming (only pending messages)
+CREATE INDEX idx_outbound_pending ON outbound_messages (scheduled_at) 
+    WHERE status = 'pending';
+
+-- Index for reconciliation loop
+CREATE INDEX idx_outbound_unknown ON outbound_messages (created_at)
+    WHERE status = 'unknown_delivery';
+
+CREATE INDEX idx_outbound_stale_sending ON outbound_messages (sent_at)
+    WHERE status = 'sending' AND sent_at < NOW() - INTERVAL '5 minutes';
+```
+
+### 3.2 Inbound Messages
+```sql
+CREATE TABLE inbound_messages (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    sender_phone    TEXT NOT NULL,
+    raw_body        TEXT NOT NULL,
+    parsed_keyword  TEXT,  -- STATUS, PAID, CALL, etc.
+    parsed_intent   TEXT,  -- account_status, payment_claim, callback_request
+    customer_id     BIGINT REFERENCES customers(id),
+    provider_event_id  TEXT UNIQUE,  -- Dedup for provider webhooks
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    processed_at    TIMESTAMPTZ,
+    response_message_id  BIGINT REFERENCES outbound_messages(id),
+    metadata        JSONB
+);
+```
+
+### 3.3 Delivery Callbacks
+```sql
+CREATE TABLE delivery_callbacks (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    provider_event_id  TEXT NOT NULL UNIQUE,  -- Dedup layer 11
+    message_id      BIGINT REFERENCES outbound_messages(id),
+    status          TEXT NOT NULL,  -- delivered, failed, sent
+    failure_code    TEXT,
+    failure_message TEXT,
+    provider_timestamp  TIMESTAMPTZ,
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+{% if needs_audit_trail %}
+### 3.4 Audit Log (Immutable, Append-Only)
+```sql
+CREATE TABLE audit_log (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    actor_type      TEXT NOT NULL,  -- system, staff, customer, api
+    actor_id        TEXT,
+    action          TEXT NOT NULL,  -- send_sms, payment_received, config_change
+    entity_type     TEXT,
+    entity_id       BIGINT,
+    {% if needs_pii_masking %}
+    description     TEXT,  -- PII masked in description
+    {% else %}
+    description     TEXT,
+    {% endif %}
+    metadata        JSONB,
+    ip_address      INET,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- No UPDATE or DELETE allowed (enforce via permissions / trigger)
+-- Partition by month for large datasets
+{% endif %}
+```
+
+{% if needs_pii_masking %}
+### 3.5 PII Masking Views
+Create database views or application-layer masking for:
+- Phone numbers: `0712***456`
+- Names: `J*** D***`
+- Email addresses: `j***@example.com`
+- National IDs: `****1234`
+{% endif %}
+
+---
+
+## 4. Domain-Specific Models
+
+{% if domain_type == "school" %}
+### School Domain Models
+
+Design these tables for a school/educational institution:
+
+```sql
+-- Students
+CREATE TABLE students (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    student_number  TEXT NOT NULL,  -- School-assigned ID
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    class_name      TEXT,  -- Grade/class
+    enrollment_date DATE,
+    status          TEXT DEFAULT 'active',  -- active, graduated, withdrawn
+    metadata        JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Guardians (parents)
+CREATE TABLE guardians (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    email           TEXT,
+    relationship    TEXT,  -- mother, father, guardian
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    metadata        JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Student-Guardian relationship (many-to-many)
+CREATE TABLE student_guardians (
+    student_id      BIGINT REFERENCES students(id),
+    guardian_id     BIGINT REFERENCES guardians(id),
+    is_primary      BOOLEAN DEFAULT FALSE,
+    PRIMARY KEY (student_id, guardian_id)
+);
+
+-- Invoices
+CREATE TABLE invoices (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    invoice_number  TEXT NOT NULL UNIQUE,
+    student_id      BIGINT REFERENCES students(id),
+    guardian_id     BIGINT REFERENCES guardians(id),  -- Billed guardian
+    term            TEXT,  -- Term 1, Term 2, etc.
+    amount          DECIMAL(12, 2) NOT NULL,
+    amount_paid     DECIMAL(12, 2) DEFAULT 0,
+    due_date        DATE NOT NULL,
+    status          TEXT DEFAULT 'unpaid',  -- unpaid, partially_paid, paid, overdue
+    description     TEXT,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Payments
+CREATE TABLE payments (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    invoice_id      BIGINT REFERENCES invoices(id),
+    guardian_id     BIGINT REFERENCES guardians(id),
+    amount          DECIMAL(12, 2) NOT NULL,
+    payment_method  TEXT,  -- mpesa, cash, bank, check
+    provider_reference  TEXT UNIQUE,  -- M-Pesa code, check number
+    payment_date    TIMESTAMPTZ NOT NULL,
+    reconciled      BOOLEAN DEFAULT FALSE,
+    reconciled_at   TIMESTAMPTZ,
+    metadata        JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "clinic" %}
+### Clinic Domain Models
+
+Design these tables for a clinic/medical practice:
+
+```sql
+-- Patients
+CREATE TABLE patients (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    patient_number  TEXT NOT NULL,  -- Clinic-assigned ID
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    date_of_birth   DATE,
+    gender          TEXT,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    {% if needs_pii_masking %}
+    -- Store medical record numbers separately with access controls
+    {% endif %}
+    metadata        JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Appointments
+CREATE TABLE appointments (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    patient_id      BIGINT REFERENCES patients(id),
+    provider_name   TEXT,  -- Doctor/nurse name
+    appointment_date TIMESTAMPTZ NOT NULL,
+    duration_minutes INTEGER DEFAULT 30,
+    type            TEXT,  -- consultation, follow-up, procedure, vaccination
+    status          TEXT DEFAULT 'scheduled',  -- scheduled, confirmed, completed, cancelled, no_show
+    notes           TEXT,
+    reminder_sent   BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Medication schedules (for adherence reminders)
+CREATE TABLE medication_schedules (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    patient_id      BIGINT REFERENCES patients(id),
+    medication_name TEXT NOT NULL,
+    dosage          TEXT,
+    frequency       TEXT,  -- daily, twice_daily, weekly
+    start_date      DATE NOT NULL,
+    end_date        DATE,
+    active          BOOLEAN DEFAULT TRUE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Payments / Billing
+CREATE TABLE payments (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    patient_id      BIGINT REFERENCES patients(id),
+    amount          DECIMAL(12, 2) NOT NULL,
+    payment_method  TEXT,
+    provider_reference  TEXT UNIQUE,
+    payment_date    TIMESTAMPTZ NOT NULL,
+    description     TEXT,
+    reconciled      BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "retail" %}
+### Retail Domain Models
+
+Design these tables for a retail shop/store:
+
+```sql
+-- Customers
+CREATE TABLE customers (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT,
+    last_name       TEXT,
+    phone_number    TEXT NOT NULL,
+    email           TEXT,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    tags            JSONB DEFAULT '[]',  -- VIP, new, at-risk
+    {% if needs_segmentation %}
+    segment         TEXT,  -- VIP, regular, dormant, new
+    last_visit_date DATE,
+    total_purchases INTEGER DEFAULT 0,
+    {% endif %}
+    {% if needs_loyalty %}
+    loyalty_points  INTEGER DEFAULT 0,
+    {% endif %}
+    {% if needs_credit %}
+    credit_balance  DECIMAL(12, 2) DEFAULT 0,
+    credit_limit    DECIMAL(12, 2) DEFAULT 0,
+    {% endif %}
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Products (optional, for order tracking)
+CREATE TABLE products (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    name            TEXT NOT NULL,
+    sku             TEXT,
+    price           DECIMAL(12, 2) NOT NULL,
+    stock_quantity  INTEGER DEFAULT 0,
+    active          BOOLEAN DEFAULT TRUE
+);
+
+-- Transactions
+CREATE TABLE transactions (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT REFERENCES customers(id),
+    total_amount    DECIMAL(12, 2) NOT NULL,
+    amount_paid     DECIMAL(12, 2) DEFAULT 0,
+    payment_method  TEXT,
+    provider_reference  TEXT UNIQUE,
+    transaction_date TIMESTAMPTZ NOT NULL,
+    status          TEXT DEFAULT 'pending',  -- pending, paid, partially_paid, overdue
+    {% if needs_credit %}
+    is_credit       BOOLEAN DEFAULT FALSE,
+    due_date        DATE,
+    {% endif %}
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Transaction items
+CREATE TABLE transaction_items (
+    id              BIGSERIAL PRIMARY KEY,
+    transaction_id  BIGINT REFERENCES transactions(id),
+    product_id      BIGINT REFERENCES products(id),
+    quantity        INTEGER NOT NULL,
+    unit_price      DECIMAL(12, 2) NOT NULL,
+    subtotal        DECIMAL(12, 2) NOT NULL
+);
+```
+{% elif domain_type == "salon" %}
+### Salon / Spa Domain Models
+
+```sql
+-- Customers
+CREATE TABLE customers (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT,
+    last_name       TEXT,
+    phone_number    TEXT NOT NULL,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    {% if needs_loyalty %}
+    loyalty_points  INTEGER DEFAULT 0,
+    {% endif %}
+    tags            JSONB DEFAULT '[]',
+    last_visit_date DATE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Services
+CREATE TABLE services (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    name            TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    price           DECIMAL(12, 2) NOT NULL,
+    active          BOOLEAN DEFAULT TRUE
+);
+
+-- Appointments/Bookings
+CREATE TABLE appointments (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT REFERENCES customers(id),
+    service_id      BIGINT REFERENCES services(id),
+    staff_name      TEXT,
+    appointment_date TIMESTAMPTZ NOT NULL,
+    status          TEXT DEFAULT 'scheduled',
+    notes           TEXT,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "farm" %}
+### Farm / Agriculture Domain Models
+
+```sql
+-- Members (farmers)
+CREATE TABLE members (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    location        TEXT,
+    farm_size_acres DECIMAL(8, 2),
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    tags            JSONB DEFAULT '[]',
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Crop schedules
+CREATE TABLE crop_schedules (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    member_id       BIGINT REFERENCES members(id),
+    crop_name       TEXT NOT NULL,
+    planting_date   DATE,
+    expected_harvest_date DATE,
+    stage            TEXT,  -- planted, growing, ready, harvested
+    metadata        JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Weather alerts
+CREATE TABLE weather_alerts (
+    id              BIGSERIAL PRIMARY KEY,
+    alert_type      TEXT NOT NULL,
+    severity        TEXT,
+    location        TEXT,
+    message         TEXT,
+    sent            BOOLEAN DEFAULT FALSE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "ngo" %}
+### NGO Domain Models
+
+```sql
+-- Beneficiaries
+CREATE TABLE beneficiaries (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    program         TEXT,
+    location        TEXT,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    metadata        JSONB,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Field workers
+CREATE TABLE field_workers (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    name            TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    region          TEXT,
+    active          BOOLEAN DEFAULT TRUE
+);
+
+-- Surveys
+CREATE TABLE surveys (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    title           TEXT NOT NULL,
+    questions       JSONB NOT NULL,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE survey_responses (
+    id              BIGSERIAL PRIMARY KEY,
+    survey_id       BIGINT REFERENCES surveys(id),
+    beneficiary_id  BIGINT REFERENCES beneficiaries(id),
+    responses       JSONB NOT NULL,
+    submitted_at    TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "church" %}
+### Church / Religious Organization Domain Models
+
+```sql
+-- Members
+CREATE TABLE members (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    ministry        TEXT,
+    tags            JSONB DEFAULT '[]',
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Events
+CREATE TABLE events (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    title           TEXT NOT NULL,
+    event_date      TIMESTAMPTZ NOT NULL,
+    location        TEXT,
+    description     TEXT,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Donations
+CREATE TABLE donations (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    member_id       BIGINT REFERENCES members(id),
+    amount          DECIMAL(12, 2) NOT NULL,
+    payment_method  TEXT,
+    provider_reference  TEXT UNIQUE,
+    donation_date   TIMESTAMPTZ NOT NULL,
+    fund            TEXT,  -- tithe, building, missions, etc.
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "property" %}
+### Property Management Domain Models
+
+```sql
+-- Tenants
+CREATE TABLE tenants_info (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    first_name      TEXT NOT NULL,
+    last_name       TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Properties
+CREATE TABLE properties (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    address         TEXT NOT NULL,
+    unit_number     TEXT,
+    rent_amount     DECIMAL(12, 2) NOT NULL,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Leases
+CREATE TABLE leases (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    tenant_info_id   BIGINT REFERENCES tenants_info(id),
+    property_id     BIGINT REFERENCES properties(id),
+    start_date      DATE NOT NULL,
+    end_date        DATE,
+    monthly_rent    DECIMAL(12, 2) NOT NULL,
+    deposit_amount  DECIMAL(12, 2),
+    status          TEXT DEFAULT 'active',
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Rent invoices
+CREATE TABLE rent_invoices (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    lease_id        BIGINT REFERENCES leases(id),
+    invoice_month   DATE NOT NULL,
+    amount          DECIMAL(12, 2) NOT NULL,
+    amount_paid     DECIMAL(12, 2) DEFAULT 0,
+    due_date        DATE NOT NULL,
+    status          TEXT DEFAULT 'unpaid',
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Maintenance requests
+CREATE TABLE maintenance_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    lease_id        BIGINT REFERENCES leases(id),
+    issue           TEXT NOT NULL,
+    priority        TEXT DEFAULT 'normal',
+    status          TEXT DEFAULT 'open',
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% elif domain_type == "logistics" %}
+### Logistics Domain Models
+
+```sql
+-- Customers
+CREATE TABLE customers (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    name            TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    preferred_language TEXT DEFAULT '{{ languages[0] if languages else "en" }}',
+    sms_opt_in      BOOLEAN DEFAULT TRUE,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Drivers
+CREATE TABLE drivers (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    name            TEXT NOT NULL,
+    phone_number    TEXT NOT NULL,
+    vehicle_plate   TEXT,
+    active          BOOLEAN DEFAULT TRUE
+);
+
+-- Deliveries
+CREATE TABLE deliveries (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT REFERENCES customers(id),
+    driver_id       BIGINT REFERENCES drivers(id),
+    tracking_number TEXT NOT NULL UNIQUE,
+    pickup_address  TEXT,
+    delivery_address TEXT,
+    status          TEXT DEFAULT 'pending',  -- pending, picked_up, in_transit, delivered, failed
+    scheduled_date  TIMESTAMPTZ,
+    delivered_at    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% else %}
+### Custom Domain Models
+
+The domain type is `{{ domain_type }}` with description:
+> {{ domain_description | default("Custom domain - define models based on the description") }}
+
+Design domain-specific tables based on the organization's needs described above. Include:
+- Customer/member/patient entity table with phone number, name, preferred language, SMS opt-in
+- Primary business entity (invoice, appointment, order, etc.)
+- Payment tracking table
+- Any domain-specific relationships
+{% endif %}
+
+---
+
+## 5. Feature-Specific Tables
+
+{% if needs_campaigns %}
+### Campaign Tables
+```sql
+CREATE TABLE campaigns (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    name            TEXT NOT NULL,
+    message_template TEXT NOT NULL,
+    target_segment  TEXT,
+    target_tags     JSONB DEFAULT '[]',
+    status          TEXT DEFAULT 'draft',  -- draft, scheduled, running, completed, cancelled
+    scheduled_at    TIMESTAMPTZ,
+    frequency_cap   INTEGER DEFAULT 1,  -- Max per customer per day
+    total_sent      INTEGER DEFAULT 0,
+    total_delivered INTEGER DEFAULT 0,
+    total_opt_outs  INTEGER DEFAULT 0,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE campaign_recipients (
+    campaign_id     BIGINT REFERENCES campaigns(id),
+    customer_id     BIGINT,
+    status          TEXT DEFAULT 'pending',  -- pending, sent, failed, opted_out
+    sent_at         TIMESTAMPTZ,
+    PRIMARY KEY (campaign_id, customer_id)
+);
+```
+{% endif %}
+
+{% if needs_loyalty %}
+### Loyalty Points Tables
+```sql
+CREATE TABLE loyalty_transactions (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT NOT NULL,
+    points          INTEGER NOT NULL,  -- Positive = earn, negative = redeem
+    reason          TEXT,  -- purchase, referral, redemption, bonus
+    reference_id    BIGINT,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% endif %}
+
+{% if needs_credit %}
+### Credit / Layaway Tables
+```sql
+CREATE TABLE credit_accounts (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT NOT NULL,
+    balance         DECIMAL(12, 2) DEFAULT 0,  -- Outstanding amount
+    credit_limit    DECIMAL(12, 2) DEFAULT 0,
+    status          TEXT DEFAULT 'active',  -- active, frozen, closed
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE credit_installments (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    credit_account_id BIGINT REFERENCES credit_accounts(id),
+    amount_due      DECIMAL(12, 2) NOT NULL,
+    due_date        DATE NOT NULL,
+    amount_paid     DECIMAL(12, 2) DEFAULT 0,
+    status          TEXT DEFAULT 'pending',  -- pending, paid, overdue
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% endif %}
+
+{% if needs_callback %}
+### Callback Queue
+```sql
+CREATE TABLE callback_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT,
+    phone_number    TEXT NOT NULL,
+    reason          TEXT,
+    status          TEXT DEFAULT 'pending',  -- pending, assigned, completed, expired
+    assigned_to     TEXT,
+    sla_deadline    TIMESTAMPTZ,
+    completed_at    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% endif %}
+
+{% if needs_hardship %}
+### Hardship / Extension Requests
+```sql
+CREATE TABLE hardship_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    customer_id     BIGINT NOT NULL,
+    entity_type     TEXT,  -- invoice, credit_account
+    entity_id       BIGINT,
+    requested_extension_days INTEGER,
+    reason          TEXT,
+    status          TEXT DEFAULT 'pending',  -- pending, approved, denied, expired
+    reviewed_by     TEXT,
+    reviewed_at     TIMESTAMPTZ,
+    sla_deadline    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+```
+{% endif %}
+
+{% if needs_audit_trail %}
+### Audit Log (detailed)
+```sql
+CREATE TABLE audit_log (
+    id              BIGSERIAL PRIMARY KEY,
+    {% if multi_tenant %}tenant_id       BIGINT NOT NULL REFERENCES tenants(id),{% endif %}
+    actor_type      TEXT NOT NULL,
+    actor_id        TEXT,
+    action          TEXT NOT NULL,
+    entity_type     TEXT,
+    entity_id       BIGINT,
+    description     TEXT,
+    metadata        JSONB,
+    ip_address      INET,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+{% endif %}
+
+---
+
+## 6. Compliance Requirements
+
+{% if compliance_framework %}
+### Compliance Framework
+This system must comply with: **{{ compliance_label | default(compliance_framework | join(", ")) }}**
+
+Compliance requirements:
+{% if "kenya_dpa" in (compliance_framework or []) %}
+- **Kenya Data Protection Act (2019):** Consent tracking, opt-out mechanism, retention limits, data minimization, right to erasure
+{% endif %}
+{% if "gdpr" in (compliance_framework or []) %}
+- **GDPR:** Right to access, right to erasure, data portability, consent management, breach notification
+{% endif %}
+{% if "ferpa" in (compliance_framework or []) %}
+- **FERPA:** Student record protection, access controls, audit logging of all record access
+{% endif %}
+{% if "hipaa" in (compliance_framework or []) %}
+- **HIPAA:** PHI encryption at rest and in transit, BAA with providers, audit trails, minimum necessary access
+{% endif %}
+{% if "ndpr" in (compliance_framework or []) %}
+- **NDPR (Nigeria):** Data protection compliance, consent, retention
+{% endif %}
+{% if "popi" in (compliance_framework or []) %}
+- **POPIA (South Africa):** Personal information protection, consent, security safeguards
+{% endif %}
+{% endif %}
+
+### Data Retention
+- **Retention period:** {{ data_retention_days | default("365") }} days
+- Design a soft-delete pattern: records get `deleted_at` timestamp, then a scheduled job purges records older than the retention period
+- Audit logs are exempt from deletion (kept indefinitely for compliance)
+
+{% if needs_pii_masking %}
+### PII Masking
+- Phone numbers masked in logs and admin views: `0712***456`
+- Names masked: `J*** D***`
+- Apply masking at the serialization layer (Pydantic response models)
+- Full PII visible only to authorized roles via explicit "unmask" permission
+{% endif %}
+
+---
+
+## 7. Indexes and Performance
+
+Design indexes for:
+- Outbound messages by status (partial index for `WHERE status = 'pending'`)
+- Customer lookup by phone number
+- Invoice/payment lookup by customer
+- Audit log by date range and entity
+- Inbound messages by provider_event_id (UNIQUE)
+- Delivery callbacks by provider_event_id (UNIQUE)
+
+For large tables (audit_log, outbound_messages), consider:
+- Monthly partitioning (PostgreSQL)
+- Archival of old records
+- Index-only scans for common queries
+
+---
+
+## Deliver
+
+Produce the following database deliverables:
+
+1. **Alembic Migration** — Initial schema migration (`alembic/versions/001_initial_schema.py`):
+   - All core tables (outbound_messages, inbound_messages, delivery_callbacks, customers)
+   - All domain-specific tables (invoices, payments, appointments, etc.)
+   - All feature-specific tables (campaigns, loyalty, credit, callback, hardship)
+   {% if needs_audit_trail %}- Audit log table{% endif %}
+   {% if multi_tenant %}- Tenants table with initial tenant{% endif %}
+   - All indexes, constraints, and foreign keys
+
+2. **SQLAlchemy Models** (`domain/models.py`):
+   - All tables as SQLAlchemy 2.0 declarative models
+   - Proper relationships (back_populates)
+   - Type annotations and docstrings
+   - Enum classes for status fields
+
+3. **Database Configuration** (`infra/database.py`):
+   - Engine setup with connection pooling
+   - Session factory (scoped_session)
+   - {{ db_engine_label | default(database_engine) }}-specific tuning
+   - Health check function
+
+4. **Seed Data Script** (`scripts/seed.py`):
+   {% if multi_tenant %}- Initial tenant record{% endif %}
+   - Default business hours configuration
+   - Default quiet hours configuration
+   - Sample {{ domain_type_label | default(domain_type) }} data for testing
+
+5. **Data Retention Job** (`workers/retention.py`):
+   - Soft-delete records older than {{ data_retention_days | default("365") }} days
+   - Preserve audit logs
+   - Run daily via Celery Beat
+
+6. **PII Masking Utilities** (`infra/masking.py`):
+   {% if needs_pii_masking %}
+   - Phone number masking: `0712***456`
+   - Name masking: `J*** D***`
+   - Email masking: `j***@example.com`
+   - Pydantic response models with masked fields
+   {% else %}
+   - No masking required (basic field access only)
+   {% endif %}
+
+Produce production-ready code. Include proper constraints, indexes, and documentation comments on every table and column.

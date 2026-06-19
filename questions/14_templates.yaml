@@ -1,0 +1,80 @@
+# ==============================================================================
+# Question Bank: Message Templates
+# Determines tone, style, and variables for SMS templates.
+# Answers feed into: SMS templates prompt
+# ==============================================================================
+
+category: templates
+label: "Message Templates"
+description: "What tone and style for messages?"
+
+questions:
+
+  - id: template_tone
+    text: "What tone should messages have?"
+    type: single_choice
+    required: true
+    choices:
+      - value: professional
+        label: "Professional and formal"
+        hint: "'Dear Parent, this is a reminder that...'"
+      - value: warm
+        label: "Warm and friendly"
+        hint: "'Hi Sarah, just a friendly reminder that...'"
+      - value: casual
+        label: "Casual and informal"
+        hint: "'Hey! Quick reminder: tuition due in 3 days.'"
+      - value: urgent
+        label: "Urgent and direct"
+        hint: "'ACTION REQUIRED: Payment of KES 5,000 overdue.'"
+      - value: mixed
+        label: "Mixed (professional for reminders, warm for confirmations)"
+        hint: "Different tones per message type"
+    feeds_into: [templates]
+
+  - id: template_variables
+    text: "Which variables should be available in templates?"
+    type: multi_choice
+    required: true
+    choices:
+      - value: first_name
+        label: "Customer first name"
+      - value: last_name
+        label: "Customer last name"
+      - value: organization_name
+        label: "Organization name"
+      - value: amount
+        label: "Amount due/paid"
+      - value: due_date
+        label: "Due date"
+      - value: balance
+        label: "Current balance"
+      - value: support_phone
+        label: "Support phone number"
+      - value: account_ref
+        label: "Account reference number"
+      - value: appointment_date
+        label: "Appointment date/time"
+      - value: loyalty_points
+        label: "Loyalty points balance"
+      - value: mpesa_code
+        label: "M-Pesa transaction code"
+      - value: custom
+        label: "Custom variables (specify)"
+    feeds_into: [templates]
+
+  - id: include_opt_out_text
+    text: "Should marketing SMS include opt-out instructions?"
+    type: boolean
+    required: true
+    default: true
+    hint: "Appends 'Reply STOP to opt out' to promotional messages — required by most regulations"
+    feeds_into: [templates, security]
+
+  - id: template_segment_limit
+    text: "Should templates respect SMS segment limits (GSM-7 / UCS-2)?"
+    type: boolean
+    required: false
+    default: true
+    hint: "Count segments to control costs — 160 chars (GSM-7) or 70 chars (UCS-2/Unicode)"
+    feeds_into: [templates, business_logic]

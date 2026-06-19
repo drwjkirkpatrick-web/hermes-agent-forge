@@ -1,0 +1,93 @@
+# ==============================================================================
+# Question Bank: Payment Integration
+# Determines payment processing and reconciliation needs.
+# Answers feed into: architecture prompt, payment reconciliation prompt, .env
+# ==============================================================================
+
+category: payments
+label: "Payment Integration"
+description: "Does the agent need to process or track payments?"
+
+questions:
+
+  - id: needs_payments
+    text: "Does the agent need to handle payments?"
+    type: boolean
+    required: true
+    default: false
+    feeds_into: [architecture, payment_reconciliation]
+
+  - id: payment_providers
+    text: "Which payment provider(s) will you integrate?"
+    type: multi_choice
+    required: true
+    depends_on:
+      needs_payments: [true]
+    choices:
+      - value: mpesa_stk
+        label: "M-Pesa STK Push (Safaricom Daraja API)"
+        hint: "Customer receives prompt to enter M-Pesa PIN — most common in Kenya"
+      - value: mpesa_c2b
+        label: "M-Pesa C2B (Customer-to-Business)"
+        hint: "Customer sends money to Paybill/Till number, webhook confirms"
+      - value: stripe
+        label: "Stripe"
+        hint: "Card payments — global, good for international"
+      - value: paypal
+        label: "PayPal"
+        hint: "Online payments"
+      - value: flutterwave
+        label: "Flutterwave"
+        hint: "Pan-African payment gateway"
+      - value: paystack
+        label: "Paystack"
+        hint: "Nigerian/African payment gateway"
+      - value: manual
+        label: "Manual payment tracking (no API)"
+        hint: "Staff records payments manually — no live integration"
+      - value: custom
+        label: "Custom payment system"
+        hint: "You have your own payment API"
+    feeds_into: [architecture, payment_reconciliation, env_template]
+
+  - id: payment_reconciliation_mode
+    text: "How should payments be reconciled?"
+    type: single_choice
+    required: true
+    depends_on:
+      needs_payments: [true]
+    choices:
+      - value: webhook
+        label: "Real-time webhook (provider pushes to us)"
+        hint: "Lowest latency — payment confirmed within seconds"
+      - value: polling
+        label: "Polling (we check periodically)"
+        hint: "Fallback if webhooks aren't available or reliable"
+      - value: hybrid
+        label: "Hybrid (webhook + polling fallback)"
+        hint: "Best of both — webhook primary, polling for missed events"
+      - value: manual
+        label: "Manual entry (staff confirms)"
+        hint: "No automated reconciliation"
+    feeds_into: [payment_reconciliation, architecture]
+
+  - id: payment_matching_strategy
+    text: "How should incoming payments be matched to customer accounts?"
+    type: single_choice
+    required: true
+    depends_on:
+      needs_payments: [true]
+    choices:
+      - value: phone_number
+        label: "By phone number"
+        hint: "Match payment sender phone to customer phone"
+      - value: account_ref
+        label: "By account reference"
+        hint: "Customer includes their account ID in payment reference"
+      - value: amount_and_phone
+        label: "By phone + amount"
+        hint: "Match by phone and expected amount (less precise)"
+      - value: manual
+        label: "Manual matching by staff"
+        hint: "Staff reviews unmatched payments and assigns them"
+    feeds_into: [payment_reconciliation]
